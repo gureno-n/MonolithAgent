@@ -1,0 +1,259 @@
+package com.guenmaru.monolithagent.audio
+
+import android.annotation.SuppressLint
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.AudioTrack
+import android.media.MediaRecorder
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+enum class VoiceState {
+    IDLE,
+    LISTENING,
+    TRANSCRIBING,
+    THINKING,
+    SPEAKING
+}
+
+/**
+ * Full-duplex voice pipeline:
+ *   AudioRecord (16 kHz PCM16, VOICE_COMMUNICATION for hardware AEC)
+ *   -> Silero VAD -> SenseVoiceSmall STT -> LLM -> SentenceChunker -> sherpa-onnx TTS -> AudioTrack
+ * While TTS is playing or LLM is streaming, VAD remains active for instant Barge-in cancellation.
+ */
+class VoicePipelineController(
+    private val voiceEngine: SherpaVoiceEngine,
+    private val scope: CoroutineScope,
+    private val onStateChanged: (VoiceState) -> Unit,
+    private val onBargeIn: () -> Unit,
+    private val onUtteranceTranscribed: (String) -> Unit
+) {
+    private val running = AtomicBoolean(false)
+    private val speakingOrGenerating = AtomicBoolean(false)
+    private val activeGenerationEpoch = AtomicInteger(0)
+
+    private var micJob: Job? = null
+    private var ttsJob: Job? = null
+    private var ttsChannel: Channel<Pair<Int, String>>? = null
+
+    @Volatile
+    private var audioTrack: AudioTrack? = null
+
+    var ttsSpeakerId: Int = 0
+    var ttsSpeed: Float = 1.05f
+
+    @SuppressLint("MissingPermission")
+    fun start(): Boolean {
+        if (!voiceEngine.isVadReady || !voiceEngine.isSttReady) return false
+        if (!running.compareAndSet(false, true)) return true
+
+        val channel = Channel<Pair<Int, String>>(Channel.UNLIMITED)
+        ttsChannel = channel
+        onStateChanged(VoiceState.LISTENING)
+
+        ttsJob = scope.launch(Dispatchers.Default) {
+            runTtsPlaybackLoop(channel)
+        }
+
+        micJob = scope.launch(Dispatchers.IO) {
+            runMicVadLoop()
+        }
+        return true
+    }
+
+    fun stop() {
+        if (!running.compareAndSet(true, false)) return
+        interruptOutput()
+        micJob?.cancel()
+        micJob = null
+        ttsChannel?.close()
+        ttsChannel = null
+        ttsJob?.cancel()
+        ttsJob = null
+        onStateChanged(VoiceState.IDLE)
+    }
+
+    fun markGenerationStarted(): Int {
+        speakingOrGenerating.set(true)
+        onStateChanged(VoiceState.THINKING)
+        return activeGenerationEpoch.incrementAndGet()
+    }
+
+    fun enqueueSpeechClause(epoch: Int, clause: String) {
+        if (!running.get() || epoch != activeGenerationEpoch.get()) return
+        if (clause.isBlank()) return
+        ttsChannel?.trySend(epoch to clause)
+    }
+
+    fun markGenerationFinished(epoch: Int) {
+        if (epoch == activeGenerationEpoch.get() && running.get()) {
+            // If nothing is queued/playing, return to LISTENING
+            if (audioTrack?.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                speakingOrGenerating.set(false)
+                onStateChanged(VoiceState.LISTENING)
+            }
+        }
+    }
+
+    fun interruptOutput() {
+        activeGenerationEpoch.incrementAndGet()
+        speakingOrGenerating.set(false)
+        // Drain pending TTS clauses
+        val ch = ttsChannel
+        if (ch != null) {
+            while (ch.tryReceive().isSuccess) { /* discard */ }
+        }
+        // Immediately stop and flush AudioTrack
+        audioTrack?.let { track ->
+            runCatching {
+                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                    track.pause()
+                    track.flush()
+                }
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun runMicVadLoop() {
+        val sampleRate = 16000
+        val windowSamples = 512 // 32 ms Silero VAD frame
+        val minBufBytes = AudioRecord.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(windowSamples * 4)
+
+        // VOICE_COMMUNICATION enables hardware acoustic echo cancellation (AEC) on Galaxy S26 Ultra
+        val recorder = AudioRecord(
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            sampleRate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+            minBufBytes * 2
+        )
+
+        val vad = voiceEngine.vad ?: run {
+            recorder.release()
+            return
+        }
+        vad.reset()
+
+        val pcmBuffer = ShortArray(windowSamples)
+        val floatBuffer = FloatArray(windowSamples)
+        var consecutiveSpeechFrames = 0
+
+        try {
+            recorder.startRecording()
+            while (running.get() && scope.isActive) {
+                val read = recorder.read(pcmBuffer, 0, windowSamples)
+                if (read <= 0) continue
+
+                for (i in 0 until read) {
+                    floatBuffer[i] = pcmBuffer[i] / 32768.0f
+                }
+
+                val frame = if (read == windowSamples) floatBuffer else floatBuffer.copyOf(read)
+                vad.acceptWaveform(frame)
+
+                // Barge-in detection: require ~160 ms (5 frames) of continuous speech while speaking/generating
+                if (vad.isSpeechDetected()) {
+                    consecutiveSpeechFrames++
+                    if (speakingOrGenerating.get() && consecutiveSpeechFrames >= 5) {
+                        interruptOutput()
+                        onBargeIn()
+                        onStateChanged(VoiceState.LISTENING)
+                    }
+                } else {
+                    consecutiveSpeechFrames = 0
+                }
+
+                while (!vad.empty()) {
+                    val segment = vad.front()
+                    vad.pop()
+                    if (segment.samples.size >= sampleRate / 4) { // >= 250 ms
+                        onStateChanged(VoiceState.TRANSCRIBING)
+                        val transcript = voiceEngine.transcribe(segment.samples)
+                        if (transcript.isNotBlank()) {
+                            onUtteranceTranscribed(transcript)
+                        } else if (running.get()) {
+                            onStateChanged(VoiceState.LISTENING)
+                        }
+                    }
+                }
+            }
+        } finally {
+            runCatching { recorder.stop() }
+            runCatching { recorder.release() }
+        }
+    }
+
+    private suspend fun runTtsPlaybackLoop(channel: Channel<Pair<Int, String>>) {
+        val sampleRate = voiceEngine.ttsSampleRate
+        val minBuf = AudioTrack.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_OUT_MONO,
+            AudioFormat.ENCODING_PCM_FLOAT
+        ).coerceAtLeast(sampleRate / 5 * 4)
+
+        val track = AudioTrack.Builder()
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
+                    .setSampleRate(sampleRate)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .build()
+            )
+            .setBufferSizeInBytes(minBuf)
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .build()
+
+        audioTrack = track
+        try {
+            for ((epoch, clause) in channel) {
+                if (!running.get() || epoch != activeGenerationEpoch.get()) continue
+                val generated = voiceEngine.synthesize(clause, ttsSpeakerId, ttsSpeed) ?: continue
+                if (!running.get() || epoch != activeGenerationEpoch.get()) continue
+
+                speakingOrGenerating.set(true)
+                onStateChanged(VoiceState.SPEAKING)
+                if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                    track.play()
+                }
+
+                // Write in small chunks so Barge-in cancels within ~40 ms
+                val samples = generated.samples
+                val chunkSize = (sampleRate / 25).coerceAtLeast(512)
+                var offset = 0
+                while (offset < samples.size && running.get() && epoch == activeGenerationEpoch.get()) {
+                    val count = minOf(chunkSize, samples.size - offset)
+                    track.write(samples, offset, count, AudioTrack.WRITE_BLOCKING)
+                    offset += count
+                }
+
+                if (epoch == activeGenerationEpoch.get() && channel.isEmpty && running.get()) {
+                    speakingOrGenerating.set(false)
+                    onStateChanged(VoiceState.LISTENING)
+                }
+            }
+        } finally {
+            runCatching { track.stop() }
+            runCatching { track.release() }
+            audioTrack = null
+        }
+    }
+}
