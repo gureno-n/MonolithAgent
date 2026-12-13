@@ -9,8 +9,6 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Image
-import androidx.compose.ui.res.painterResource
-import com.guenmaru.monolithagent.R
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -43,7 +41,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Mic
@@ -52,16 +50,20 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -80,18 +82,21 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.guenmaru.monolithagent.R
 import com.guenmaru.monolithagent.audio.VoiceState
+import com.guenmaru.monolithagent.data.TtsEngineMode
 import com.guenmaru.monolithagent.model.ChatMessage
 import com.guenmaru.monolithagent.model.ChatSession
 import com.guenmaru.monolithagent.model.InteractionMode
 import com.guenmaru.monolithagent.model.MessageRole
-import com.guenmaru.monolithagent.model.ModelInventory
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -134,9 +139,34 @@ fun MonolithScreen(
     val state by viewModel.uiState.collectAsState()
     val context = LocalContext.current
     var draftText by remember { mutableStateOf("") }
+    var editingMessage by remember { mutableStateOf<ChatMessage?>(null) }
     val listState = rememberLazyListState()
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
+
+    if (state.showSettingsScreen) {
+        SettingsScreen(
+            state = state,
+            hasAllFilesAccess = hasAllFilesAccess,
+            onBack = { viewModel.setShowSettingsScreen(false) },
+            onSelectContextTokens = { viewModel.setMaxContextTokens(it) },
+            onSelectTtsEngineMode = { viewModel.setTtsEngineMode(it) },
+            onSelectSpeakerId = { viewModel.setTtsSpeakerId(it) },
+            onChangeSpeechRate = { viewModel.setTtsSpeechRate(it) },
+            onTestSpeakTts = { viewModel.testSpeakTts() },
+            onSaveSystemPrompt = { viewModel.saveSystemPrompt(it) },
+            onResetSystemPrompt = { viewModel.resetSystemPromptToDefault() },
+            onToggleTool = { id, on -> viewModel.toggleTool(id, on) },
+            onSetAllTools = { viewModel.setAllToolsEnabled(it) },
+            onAddScheduledTask = { n, p, i -> viewModel.addScheduledTask(n, p, i) },
+            onToggleScheduledTask = { id, on -> viewModel.toggleScheduledTask(id, on) },
+            onDeleteScheduledTask = { viewModel.deleteScheduledTask(it) },
+            onRunScheduledTaskNow = { viewModel.runScheduledTaskNow(it) },
+            onRequestAllFilesAccess = onRequestAllFilesAccess,
+            onRescanModels = { viewModel.refreshAndInitializeModels() }
+        )
+        return
+    }
 
     LaunchedEffect(state.messages.size, state.activeSessionId) {
         if (state.messages.isNotEmpty()) {
@@ -158,16 +188,15 @@ fun MonolithScreen(
                     viewModel.selectSession(id)
                     scope.launch { drawerState.close() }
                 },
-                onDeleteSession = { id ->
-                    viewModel.deleteSession(id)
+                onDeleteSession = { id -> viewModel.deleteSession(id) },
+                onOpenSettings = {
+                    scope.launch { drawerState.close() }
+                    viewModel.setShowSettingsScreen(true)
                 }
             )
         }
     ) {
-        Surface(
-            modifier = Modifier.fillMaxSize(),
-            color = ObsidianBg
-        ) {
+        Surface(modifier = Modifier.fillMaxSize(), color = ObsidianBg) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
@@ -211,7 +240,7 @@ fun MonolithScreen(
                         onClick = {
                             val (md, savedPath) = viewModel.exportActiveSessionToFile()
                             Toast.makeText(context, "保存しました: $savedPath", Toast.LENGTH_SHORT).show()
-                            shareText(context, "Monolith Agent Log: ${state.activeSessionTitle}", md)
+                            shareText(context, "MonolithAgent Log: ${state.activeSessionTitle}", md)
                         }
                     ) {
                         Icon(
@@ -224,7 +253,10 @@ fun MonolithScreen(
                         Icon(Icons.Default.Add, contentDescription = "新規チャット", tint = TextSecondary)
                     }
                     IconButton(onClick = { viewModel.setShowSetupDialog(true) }) {
-                        Icon(Icons.Default.Settings, contentDescription = "モデル・権限設定", tint = AccentSky)
+                        Icon(Icons.Default.Tune, contentDescription = "クイック設定", tint = TextSecondary)
+                    }
+                    IconButton(onClick = { viewModel.setShowSettingsScreen(true) }) {
+                        Icon(Icons.Default.Settings, contentDescription = "設定画面", tint = AccentSky)
                     }
                 }
 
@@ -246,10 +278,25 @@ fun MonolithScreen(
                     )
                     StatusBadge("VAD", state.inventory?.isVadReady == true)
                     StatusBadge("STT", state.inventory?.isSttReady == true)
+                    val ttsLabel = if (state.ttsEngineMode == TtsEngineMode.ANDROID) {
+                        "TTS:ANDROID"
+                    } else {
+                        "TTS:KOKORO(#${state.ttsSpeakerId})"
+                    }
+                    val ttsOk = if (state.ttsEngineMode == TtsEngineMode.ANDROID) {
+                        state.androidTtsReady
+                    } else {
+                        state.inventory?.isTtsReady == true
+                    }
                     StatusBadge(
-                        label = "TTS:${state.inventory?.ttsBackend?.name ?: "NONE"}(#${state.ttsSpeakerId})",
-                        ok = state.inventory?.isTtsReady == true,
+                        label = ttsLabel,
+                        ok = ttsOk,
                         onClick = { viewModel.setShowSetupDialog(true) }
+                    )
+                    StatusBadge(
+                        label = "TOOLS:${state.enabledToolIds.size}",
+                        ok = state.enabledToolIds.isNotEmpty(),
+                        onClick = { viewModel.setShowSettingsScreen(true) }
                     )
                     StatusBadge(
                         label = if (hasAllFilesAccess) "STORAGE:OK" else "STORAGE:OFF",
@@ -276,7 +323,7 @@ fun MonolithScreen(
                     )
                 }
 
-                // Chat Timeline + New Chat Centered Logo
+                // Chat Timeline + New Chat Full-Width Logo
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -288,11 +335,12 @@ fun MonolithScreen(
                         contentPadding = PaddingValues(16.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-
                         items(state.messages, key = { it.id }) { msg ->
                             ChatBubble(
                                 message = msg,
-                                onCopy = { label, content -> copyTextToClipboard(context, label, content) }
+                                onCopy = { label, content -> copyTextToClipboard(context, label, content) },
+                                onEditUserMessage = { m -> editingMessage = m },
+                                onRerunUserMessage = { m -> viewModel.rerunFromUserMessage(m.id) }
                             )
                         }
                     }
@@ -307,14 +355,14 @@ fun MonolithScreen(
                     ) {
                         Image(
                             painter = painterResource(id = R.drawable.monolith_logo),
-                            contentDescription = "Monolith Agent Logo",
-                            contentScale = androidx.compose.ui.layout.ContentScale.FillWidth,
+                            contentDescription = "MonolithAgent Logo",
+                            contentScale = ContentScale.FillWidth,
                             modifier = Modifier.fillMaxWidth()
                         )
                     }
                 }
 
-                // Voice State Bar (when active)
+                // Voice State Bar
                 if (state.isVoiceModeActive) {
                     Row(
                         modifier = Modifier
@@ -329,8 +377,8 @@ fun MonolithScreen(
                             text = when (state.voiceState) {
                                 VoiceState.LISTENING -> "音声待機中 — 話しかけてください"
                                 VoiceState.TRANSCRIBING -> "音声認識中 (SenseVoice)..."
-                                VoiceState.THINKING -> "応答生成中 (Gemma 4 / Thinking OFF)..."
-                                VoiceState.SPEAKING -> "読み上げ中 — 話しかけると割り込み停止"
+                                VoiceState.THINKING -> "応答生成中..."
+                                VoiceState.SPEAKING -> "読み上げ中 (${state.ttsEngineMode.label}) — 話しかけると割り込み停止"
                                 VoiceState.IDLE -> "待機中"
                             },
                             color = AccentTeal,
@@ -414,17 +462,33 @@ fun MonolithScreen(
         }
     }
 
+    // Quick Settings Popup (NO model directory path!)
     if (state.showSetupDialog) {
-        ModelSetupDialog(
-            inventory = state.inventory,
+        QuickSetupDialog(
             maxContextTokens = state.maxContextTokens,
+            ttsEngineMode = state.ttsEngineMode,
             ttsSpeakerId = state.ttsSpeakerId,
             hasAllFilesAccess = hasAllFilesAccess,
-            onSelectContextTokens = { tokens -> viewModel.setMaxContextTokens(tokens) },
-            onSelectSpeakerId = { sid -> viewModel.setTtsSpeakerId(sid) },
+            onSelectContextTokens = { viewModel.setMaxContextTokens(it) },
+            onSelectTtsEngineMode = { viewModel.setTtsEngineMode(it) },
+            onSelectSpeakerId = { viewModel.setTtsSpeakerId(it) },
+            onTestSpeakTts = { viewModel.testSpeakTts() },
             onRequestAllFilesAccess = onRequestAllFilesAccess,
             onRescan = { viewModel.refreshAndInitializeModels() },
+            onOpenFullSettings = { viewModel.setShowSettingsScreen(true) },
             onDismiss = { viewModel.setShowSetupDialog(false) }
+        )
+    }
+
+    // Edit User Message Dialog
+    editingMessage?.let { target ->
+        EditUserMessageDialog(
+            initialText = target.text,
+            onConfirm = { newText ->
+                editingMessage = null
+                viewModel.rerunFromUserMessage(target.id, newText)
+            },
+            onDismiss = { editingMessage = null }
         )
     }
 }
@@ -435,7 +499,8 @@ private fun SessionDrawerContent(
     activeSessionId: String,
     onNewSession: () -> Unit,
     onSelectSession: (String) -> Unit,
-    onDeleteSession: (String) -> Unit
+    onDeleteSession: (String) -> Unit,
+    onOpenSettings: () -> Unit
 ) {
     val dateFmt = remember { SimpleDateFormat("MM/dd HH:mm", Locale.JAPAN) }
 
@@ -463,10 +528,7 @@ private fun SessionDrawerContent(
             Button(
                 onClick = onNewSession,
                 modifier = Modifier.fillMaxWidth(),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = Color(0xFF1A2940),
-                    contentColor = AccentSky
-                ),
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1A2940), contentColor = AccentSky),
                 shape = RoundedCornerShape(10.dp)
             ) {
                 Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -513,10 +575,7 @@ private fun SessionDrawerContent(
                                 fontFamily = FontFamily.Monospace
                             )
                         }
-                        IconButton(
-                            onClick = { onDeleteSession(session.id) },
-                            modifier = Modifier.size(30.dp)
-                        ) {
+                        IconButton(onClick = { onDeleteSession(session.id) }, modifier = Modifier.size(30.dp)) {
                             Icon(
                                 Icons.Default.DeleteOutline,
                                 contentDescription = "削除",
@@ -526,6 +585,19 @@ private fun SessionDrawerContent(
                         }
                     }
                 }
+            }
+
+            Spacer(Modifier.height(8.dp))
+            HorizontalDivider(color = BorderHair, thickness = 1.dp)
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(
+                onClick = onOpenSettings,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Icon(Icons.Default.Settings, contentDescription = null, modifier = Modifier.size(17.dp), tint = AccentSky)
+                Spacer(Modifier.width(6.dp))
+                Text("設定（プロンプト・ツール・定期実行）", color = AccentSky, fontSize = 12.sp)
             }
         }
     }
@@ -551,145 +623,229 @@ private fun StatusBadge(label: String, ok: Boolean, onClick: (() -> Unit)? = nul
 @Composable
 private fun ChatBubble(
     message: ChatMessage,
-    onCopy: (label: String, content: String) -> Unit
+    onCopy: (label: String, content: String) -> Unit,
+    onEditUserMessage: (ChatMessage) -> Unit,
+    onRerunUserMessage: (ChatMessage) -> Unit
 ) {
     val isUser = message.role == MessageRole.USER
     var showThought by remember { mutableStateOf(false) }
     var copiedRecently by remember { mutableStateOf(false) }
+    var showUserMenu by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
     Column(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = if (isUser) Alignment.End else Alignment.Start
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth(0.92f)
-                .clip(RoundedCornerShape(12.dp))
-                .background(if (isUser) Color(0xFF1A2940) else SurfacePanel)
-                .border(1.dp, if (isUser) AccentSky.copy(alpha = 0.35f) else BorderHair, RoundedCornerShape(12.dp))
-                .padding(12.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+        Box {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth(0.92f)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(if (isUser) Color(0xFF1A2940) else SurfacePanel)
+                    .border(1.dp, if (isUser) AccentSky.copy(alpha = 0.35f) else BorderHair, RoundedCornerShape(12.dp))
+                    .then(if (isUser) Modifier.clickable { showUserMenu = true } else Modifier)
+                    .padding(12.dp)
             ) {
-                Text(
-                    text = if (isUser) "YOU" else "MONOLITH",
-                    color = if (isUser) AccentSky else AccentTeal,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace
-                )
-                if (message.mode == InteractionMode.VOICE) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     Text(
-                        text = "VOICE",
-                        color = AccentTeal,
-                        fontSize = 9.sp,
+                        text = if (isUser) "YOU" else "MONOLITH",
+                        color = if (isUser) AccentSky else AccentTeal,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace
                     )
-                }
-                Spacer(Modifier.weight(1f))
-                if (message.text.isNotBlank()) {
-                    Icon(
-                        imageVector = if (copiedRecently) Icons.Default.Check else Icons.Default.ContentCopy,
-                        contentDescription = "メッセージをコピー",
-                        tint = if (copiedRecently) AccentTeal else TextSecondary.copy(alpha = 0.7f),
-                        modifier = Modifier
-                            .size(15.dp)
-                            .clickable {
-                                onCopy("MonolithMessage", message.text)
-                                copiedRecently = true
-                                scope.launch {
-                                    delay(1500)
-                                    copiedRecently = false
+                    if (message.mode == InteractionMode.VOICE) {
+                        Text(
+                            text = "VOICE",
+                            color = AccentTeal,
+                            fontSize = 9.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                    Spacer(Modifier.weight(1f))
+                    if (message.text.isNotBlank() && !isUser) {
+                        Icon(
+                            imageVector = if (copiedRecently) Icons.Default.Check else Icons.Default.ContentCopy,
+                            contentDescription = "メッセージをコピー",
+                            tint = if (copiedRecently) AccentTeal else TextSecondary.copy(alpha = 0.7f),
+                            modifier = Modifier
+                                .size(15.dp)
+                                .clickable {
+                                    onCopy("MonolithMessage", message.text)
+                                    copiedRecently = true
+                                    scope.launch {
+                                        delay(1500)
+                                        copiedRecently = false
+                                    }
                                 }
-                            }
-                    )
-                }
-            }
-
-            if (message.toolLogs.isNotEmpty()) {
-                Spacer(Modifier.height(6.dp))
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(Color(0xFF0E1726))
-                        .padding(horizontal = 8.dp, vertical = 5.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    for (log in message.toolLogs) {
-                        Text(
-                            text = log,
-                            color = AccentSky.copy(alpha = 0.9f),
-                            fontSize = 10.sp,
-                            fontFamily = FontFamily.Monospace,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
-            }
 
-            if (message.thought.isNotBlank()) {
-                Spacer(Modifier.height(6.dp))
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = if (showThought) "▼ Thinking" else "▶ Thinking (${message.thought.length} chars)",
-                        color = AccentWarn,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                        modifier = Modifier.clickable { showThought = !showThought }
-                    )
+                if (message.toolLogs.isNotEmpty()) {
+                    Spacer(Modifier.height(6.dp))
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(Color(0xFF0E1726))
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        for (log in message.toolLogs) {
+                            Text(
+                                text = log,
+                                color = AccentSky.copy(alpha = 0.9f),
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                if (message.thought.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = if (showThought) "▼ Thinking" else "▶ Thinking (${message.thought.length} chars)",
+                            color = AccentWarn,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.clickable { showThought = !showThought }
+                        )
+                        if (showThought) {
+                            Text(
+                                text = "[コピー]",
+                                color = TextSecondary,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier.clickable { onCopy("MonolithThinking", message.thought) }
+                            )
+                        }
+                    }
                     if (showThought) {
+                        Spacer(Modifier.height(4.dp))
                         Text(
-                            text = "[コピー]",
+                            text = message.thought,
                             color = TextSecondary,
-                            fontSize = 10.sp,
-                            fontFamily = FontFamily.Monospace,
-                            modifier = Modifier.clickable {
-                                onCopy("MonolithThinking", message.thought)
-                            }
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp
                         )
                     }
                 }
-                if (showThought) {
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = message.thought,
-                        color = TextSecondary,
-                        fontSize = 12.sp,
-                        lineHeight = 17.sp
+
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = message.text.ifBlank { if (message.isStreaming) "..." else "" },
+                    color = TextPrimary,
+                    fontSize = 14.sp,
+                    lineHeight = 21.sp
+                )
+            }
+
+            if (isUser) {
+                DropdownMenu(
+                    expanded = showUserMenu,
+                    onDismissRequest = { showUserMenu = false },
+                    modifier = Modifier.background(SurfacePanel)
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("編集", color = TextPrimary, fontSize = 13.sp) },
+                        leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null, tint = AccentSky, modifier = Modifier.size(18.dp)) },
+                        onClick = {
+                            showUserMenu = false
+                            onEditUserMessage(message)
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("再実行", color = TextPrimary, fontSize = 13.sp) },
+                        leadingIcon = { Icon(Icons.Default.Refresh, contentDescription = null, tint = AccentTeal, modifier = Modifier.size(18.dp)) },
+                        onClick = {
+                            showUserMenu = false
+                            onRerunUserMessage(message)
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("コピー", color = TextPrimary, fontSize = 13.sp) },
+                        leadingIcon = { Icon(Icons.Default.ContentCopy, contentDescription = null, tint = TextSecondary, modifier = Modifier.size(18.dp)) },
+                        onClick = {
+                            showUserMenu = false
+                            onCopy("MonolithUserMessage", message.text)
+                        }
                     )
                 }
             }
-
-            Spacer(Modifier.height(4.dp))
-            Text(
-                text = message.text.ifBlank { if (message.isStreaming) "..." else "" },
-                color = TextPrimary,
-                fontSize = 14.sp,
-                lineHeight = 21.sp
-            )
         }
     }
 }
 
 @Composable
-private fun ModelSetupDialog(
-    inventory: ModelInventory?,
+private fun EditUserMessageDialog(
+    initialText: String,
+    onConfirm: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var text by remember(initialText) { mutableStateOf(initialText) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = SurfacePanel,
+        titleContentColor = TextPrimary,
+        title = { Text("メッセージを編集して再実行", fontWeight = FontWeight.Bold, fontSize = 15.sp) },
+        text = {
+            OutlinedTextField(
+                value = text,
+                onValueChange = { text = it },
+                minLines = 3,
+                maxLines = 8,
+                modifier = Modifier.fillMaxWidth(),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = TextPrimary,
+                    unfocusedTextColor = TextPrimary,
+                    focusedBorderColor = AccentSky,
+                    unfocusedBorderColor = BorderHair,
+                    cursorColor = AccentSky
+                )
+            )
+        },
+        confirmButton = {
+            TextButton(
+                enabled = text.isNotBlank(),
+                onClick = { onConfirm(text.trim()) }
+            ) {
+                Text("送信", color = AccentSky, fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("キャンセル", color = TextSecondary)
+            }
+        }
+    )
+}
+
+@Composable
+private fun QuickSetupDialog(
     maxContextTokens: Int,
+    ttsEngineMode: TtsEngineMode,
     ttsSpeakerId: Int,
     hasAllFilesAccess: Boolean,
     onSelectContextTokens: (Int) -> Unit,
+    onSelectTtsEngineMode: (TtsEngineMode) -> Unit,
     onSelectSpeakerId: (Int) -> Unit,
+    onTestSpeakTts: () -> Unit,
     onRequestAllFilesAccess: () -> Unit,
     onRescan: () -> Unit,
+    onOpenFullSettings: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val contextChoices = listOf(4096 to "4K", 8192 to "8K", 16384 to "16K")
@@ -706,7 +862,7 @@ private fun ModelSetupDialog(
         containerColor = SurfacePanel,
         titleContentColor = TextPrimary,
         textContentColor = TextSecondary,
-        title = { Text("モデル・音声・コンテキスト設定", fontWeight = FontWeight.Bold) },
+        title = { Text("クイック設定", fontWeight = FontWeight.Bold) },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -722,16 +878,8 @@ private fun ModelSetupDialog(
                         .padding(10.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text(
-                        text = "コンテキスト上限 (maxNumTokens)",
-                        color = TextPrimary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
+                    Text("コンテキスト上限", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         for ((tokens, label) in contextChoices) {
                             val selected = maxContextTokens == tokens
                             Box(
@@ -739,11 +887,7 @@ private fun ModelSetupDialog(
                                     .weight(1f)
                                     .clip(RoundedCornerShape(6.dp))
                                     .background(if (selected) Color(0xFF1A2940) else ObsidianBg)
-                                    .border(
-                                        1.dp,
-                                        if (selected) AccentSky else BorderHair,
-                                        RoundedCornerShape(6.dp)
-                                    )
+                                    .border(1.dp, if (selected) AccentSky else BorderHair, RoundedCornerShape(6.dp))
                                     .clickable {
                                         onSelectContextTokens(tokens)
                                         onDismiss()
@@ -751,24 +895,13 @@ private fun ModelSetupDialog(
                                     .padding(vertical = 8.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Text(
-                                    text = label,
-                                    color = if (selected) AccentSky else TextSecondary,
-                                    fontSize = 12.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold
-                                )
+                                Text(label, color = if (selected) AccentSky else TextSecondary, fontSize = 12.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
                             }
                         }
                     }
-                    Text(
-                        text = "選択すると自動でLLMを再初期化します（8K推奨）。",
-                        color = TextSecondary,
-                        fontSize = 10.sp
-                    )
                 }
 
-                // Kokoro Japanese Speaker Selector
+                // TTS Engine & Speaker Selector
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -778,87 +911,72 @@ private fun ModelSetupDialog(
                         .padding(10.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text(
-                        text = "Kokoro 日本語話者 (sid)",
-                        color = TextPrimary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        for ((sid, label) in jpSpeakers) {
-                            val selected = ttsSpeakerId == sid
+                    Text("TTS エンジン", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for (mode in TtsEngineMode.entries) {
+                            val selected = ttsEngineMode == mode
                             Box(
                                 modifier = Modifier
+                                    .weight(1f)
                                     .clip(RoundedCornerShape(6.dp))
                                     .background(if (selected) Color(0xFF0F242A) else ObsidianBg)
-                                    .border(
-                                        1.dp,
-                                        if (selected) AccentTeal else BorderHair,
-                                        RoundedCornerShape(6.dp)
-                                    )
-                                    .clickable { onSelectSpeakerId(sid) }
-                                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                                    .border(1.dp, if (selected) AccentTeal else BorderHair, RoundedCornerShape(6.dp))
+                                    .clickable { onSelectTtsEngineMode(mode) }
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center
                             ) {
-                                Text(
-                                    text = label,
-                                    color = if (selected) AccentTeal else TextSecondary,
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace
-                                )
+                                Text(mode.label, color = if (selected) AccentTeal else TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                             }
                         }
                     }
-                }
-
-                // Storage permission section
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(Color(0xFF101928))
-                        .border(1.dp, BorderHair, RoundedCornerShape(8.dp))
-                        .padding(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = "内部ストレージ全ファイルアクセス: ${if (hasAllFilesAccess) "許可済み" else "未許可"}",
-                        color = if (hasAllFilesAccess) AccentTeal else AccentWarn,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    if (!hasAllFilesAccess) {
-                        Button(
-                            onClick = onRequestAllFilesAccess,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = Color(0xFF1A2940),
-                                contentColor = AccentSky
-                            ),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    if (ttsEngineMode == TtsEngineMode.KOKORO) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("設定画面で許可する", fontSize = 12.sp)
+                            for ((sid, label) in jpSpeakers) {
+                                val selected = ttsSpeakerId == sid
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (selected) Color(0xFF0F242A) else ObsidianBg)
+                                        .border(1.dp, if (selected) AccentTeal else BorderHair, RoundedCornerShape(6.dp))
+                                        .clickable { onSelectSpeakerId(sid) }
+                                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                                ) {
+                                    Text("$sid:$label", color = if (selected) AccentTeal else TextSecondary, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                                }
+                            }
                         }
+                    }
+                    TextButton(onClick = onTestSpeakTts, contentPadding = PaddingValues(0.dp)) {
+                        Text("TTS テスト再生", color = AccentTeal, fontSize = 11.sp)
                     }
                 }
 
-                HorizontalDivider(color = BorderHair, thickness = 1.dp)
+                if (!hasAllFilesAccess) {
+                    Button(
+                        onClick = onRequestAllFilesAccess,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentWarn, contentColor = ObsidianBg),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text("全ファイルアクセス権限を許可", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
 
-                Text(
-                    text = "モデル配置先:\n${inventory?.rootDir?.absolutePath ?: "filesDir/models"}",
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp,
-                    color = AccentSky
-                )
-                ModelLine("LLM (.litertlm)", inventory?.llmModelFile?.name, "models/llm/gemma-4-E4B-it.litertlm")
-                ModelLine("VAD (Silero)", inventory?.vadModelFile?.name, "models/vad/silero_vad.onnx")
-                ModelLine("STT (SenseVoice)", inventory?.sttModelFile?.name, "models/stt/model.int8.onnx + tokens.txt")
-                ModelLine("TTS (Kokoro/VITS)", inventory?.ttsModelFile?.name, "models/tts/kokoro/")
+                Button(
+                    onClick = onOpenFullSettings,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1A2940), contentColor = AccentSky),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Icon(Icons.Default.Settings, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("詳細設定画面を開く", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
             }
         },
         confirmButton = {
@@ -866,9 +984,7 @@ private fun ModelSetupDialog(
                 onRescan()
                 onDismiss()
             }) {
-                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp), tint = AccentTeal)
-                Spacer(Modifier.width(4.dp))
-                Text("再スキャン＆読込", color = AccentTeal)
+                Text("再スキャン", color = AccentSky)
             }
         },
         dismissButton = {
@@ -877,24 +993,4 @@ private fun ModelSetupDialog(
             }
         }
     )
-}
-
-@Composable
-private fun ModelLine(title: String, foundName: String?, expectedPath: String) {
-    Column {
-        Text(
-            text = "$title: ${foundName ?: "未配置"}",
-            color = if (foundName != null) AccentTeal else AccentWarn,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold
-        )
-        if (foundName == null) {
-            Text(
-                text = "→ $expectedPath",
-                color = TextSecondary,
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace
-            )
-        }
-    }
 }

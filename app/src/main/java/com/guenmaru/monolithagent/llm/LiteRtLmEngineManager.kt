@@ -13,10 +13,12 @@ import com.google.ai.edge.litertlm.Message
 import com.google.ai.edge.litertlm.ThinkingConfig
 import com.google.ai.edge.litertlm.ToolChoice
 import com.google.ai.edge.litertlm.tool
+import com.guenmaru.monolithagent.data.AppSettingsRepository
+import com.guenmaru.monolithagent.data.ToolCatalog
 import com.guenmaru.monolithagent.model.ChatMessage
 import com.guenmaru.monolithagent.model.InteractionMode
 import com.guenmaru.monolithagent.model.MessageRole
-import com.guenmaru.monolithagent.tools.MonolithToolSet
+import com.guenmaru.monolithagent.tools.MonolithToolRegistry
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collect
@@ -27,7 +29,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Single-owner manager for LiteRT-LM Engine and Conversation.
- * All initialization, streaming, cancellation, and closing run on a dedicated single-thread executor.
+ * Supports custom system prompt and per-tool registration to save context tokens.
  */
 class LiteRtLmEngineManager(
     private val appContext: Context,
@@ -41,7 +43,9 @@ class LiteRtLmEngineManager(
     private var engine: Engine? = null
     private var conversation: Conversation? = null
     private var activeBackendName: String = "NONE"
-    private var activeMaxTokens: Int = 4096
+    private var activeMaxTokens: Int = 8192
+    private var activeSystemPrompt: String = AppSettingsRepository.DEFAULT_SYSTEM_PROMPT
+    private var activeEnabledToolIds: Set<String> = ToolCatalog.defaultEnabledIds
     private val isClosed = AtomicBoolean(false)
 
     val isReady: Boolean get() = engine != null && conversation != null
@@ -51,7 +55,9 @@ class LiteRtLmEngineManager(
     suspend fun initialize(
         modelFile: File,
         preferGpu: Boolean = true,
-        maxNumTokens: Int = 4096,
+        maxNumTokens: Int = 8192,
+        systemPrompt: String = AppSettingsRepository.DEFAULT_SYSTEM_PROMPT,
+        enabledToolIds: Set<String> = ToolCatalog.defaultEnabledIds,
         initialHistory: List<ChatMessage> = emptyList()
     ): Result<String> = withContext(dispatcher) {
         runCatching {
@@ -94,6 +100,8 @@ class LiteRtLmEngineManager(
             engine = readyEngine
             activeBackendName = chosenLabel
             activeMaxTokens = maxNumTokens
+            activeSystemPrompt = systemPrompt.ifBlank { AppSettingsRepository.DEFAULT_SYSTEM_PROMPT }
+            activeEnabledToolIds = enabledToolIds
             conversation = createUnifiedConversation(readyEngine, initialHistory)
             chosenLabel
         }
@@ -103,15 +111,13 @@ class LiteRtLmEngineManager(
         readyEngine: Engine,
         history: List<ChatMessage> = emptyList()
     ): Conversation {
-        val toolSet = MonolithToolSet(appContext, onToolLog)
-        val basePrompt = """
-            あなたは Galaxy 端末上で完全ローカル動作するパーソナルAI「Monolith Agent」です。
-            - ユーザーには日本語で簡潔かつ的確に返答してください。
-            - [VOICE_MODE] が先頭に付いた発話には、読み上げに適した自然な日本語の口語で 1〜3 文以内に短く答えてください。返答に [VOICE_MODE] というタグや記号・箇条書きは絶対に含めないでください。
-            - ファイル・フォルダ操作には Termux ではなく専用の内部ストレージツール（listFiles, createDirectory, moveMultiple, moveFileOrFolder, copyFileOrFolder, readTextFile, writeTextFile, searchFiles, deleteFile）を使ってください。
-            - 2つ以上のファイルやフォルダを移動するときは、moveFileOrFolder を繰り返さず必ず moveMultiple で1回にまとめて移動してください。
-        """.trimIndent()
+        val enabledToolSets = MonolithToolRegistry.buildEnabledTools(
+            appContext = appContext,
+            enabledToolIds = activeEnabledToolIds,
+            onToolLog = onToolLog
+        )
 
+        val basePrompt = activeSystemPrompt.ifBlank { AppSettingsRepository.DEFAULT_SYSTEM_PROMPT }
         val historyBlock = buildHistoryContext(history)
         val fullSystemPrompt = if (historyBlock.isBlank()) {
             basePrompt
@@ -122,7 +128,7 @@ class LiteRtLmEngineManager(
         return readyEngine.createConversation(
             ConversationConfig(
                 systemInstruction = Contents.of(fullSystemPrompt),
-                tools = listOf(tool(toolSet)),
+                tools = enabledToolSets.map { tool(it) },
                 automaticToolCalling = true,
                 thinkingConfig = ThinkingConfig(enableThinking = true)
             )
@@ -151,16 +157,25 @@ class LiteRtLmEngineManager(
         return sb.toString().trim()
     }
 
-    suspend fun resetConversation(history: List<ChatMessage> = emptyList()): Result<Unit> =
-        withContext(dispatcher) {
-            runCatching {
-                val eng = engine ?: throw IllegalStateException("Engine not initialized")
-                conversation?.let { conv ->
-                    runCatching { conv.close() }
-                }
-                conversation = createUnifiedConversation(eng, history)
+    suspend fun resetConversation(
+        history: List<ChatMessage> = emptyList(),
+        systemPrompt: String? = null,
+        enabledToolIds: Set<String>? = null
+    ): Result<Unit> = withContext(dispatcher) {
+        runCatching {
+            val eng = engine ?: throw IllegalStateException("Engine not initialized")
+            if (systemPrompt != null) {
+                activeSystemPrompt = systemPrompt.ifBlank { AppSettingsRepository.DEFAULT_SYSTEM_PROMPT }
             }
+            if (enabledToolIds != null) {
+                activeEnabledToolIds = enabledToolIds
+            }
+            conversation?.let { conv ->
+                runCatching { conv.close() }
+            }
+            conversation = createUnifiedConversation(eng, history)
         }
+    }
 
     suspend fun streamReply(
         userText: String,
@@ -181,9 +196,10 @@ class LiteRtLmEngineManager(
                 InteractionMode.VOICE -> ThinkingConfig(enableThinking = false)
             }
 
-            val toolChoice: ToolChoice = when (mode) {
-                InteractionMode.TEXT -> ToolChoice.Auto
-                InteractionMode.VOICE -> ToolChoice.None
+            val toolChoice: ToolChoice = when {
+                mode == InteractionMode.VOICE -> ToolChoice.None
+                activeEnabledToolIds.isEmpty() -> ToolChoice.None
+                else -> ToolChoice.Auto
             }
 
             conv.sendMessageAsync(

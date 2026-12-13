@@ -14,8 +14,8 @@ android {
         applicationId = "com.guenmaru.monolithagent"
         minSdk = 26
         targetSdk = 35
-        versionCode = 12
-        versionName = "0.5.3"
+        versionCode = 13
+        versionName = "0.6.0"
 
         ndk {
             // Galaxy S26 Ultra & modern Android devices (64-bit ARM)
@@ -66,8 +66,9 @@ dependencies {
     // 2. On-device VAD + STT + TTS (sherpa-onnx prebuilt AAR)
     implementation(files("libs/sherpa-onnx-1.13.8.aar"))
 
-    // JSON persistence for chat session history
+    // JSON persistence & periodic background scheduling
     implementation("com.google.code.gson:gson:2.11.0")
+    implementation("androidx.work:work-runtime-ktx:2.10.0")
 
     // Jetpack Compose & AndroidX
     val composeBom = platform("androidx.compose:compose-bom:2025.04.01")

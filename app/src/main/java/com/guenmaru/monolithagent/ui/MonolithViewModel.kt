@@ -1,16 +1,19 @@
 package com.guenmaru.monolithagent.ui
 
 import android.app.Application
-import android.content.Context
 import android.os.Build
 import android.os.Environment
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.guenmaru.monolithagent.audio.AndroidTtsEngine
 import com.guenmaru.monolithagent.audio.SentenceChunker
 import com.guenmaru.monolithagent.audio.SherpaVoiceEngine
 import com.guenmaru.monolithagent.audio.VoicePipelineController
 import com.guenmaru.monolithagent.audio.VoiceState
+import com.guenmaru.monolithagent.data.AppSettingsRepository
 import com.guenmaru.monolithagent.data.SessionRepository
+import com.guenmaru.monolithagent.data.ToolCatalog
+import com.guenmaru.monolithagent.data.TtsEngineMode
 import com.guenmaru.monolithagent.llm.LiteRtLmEngineManager
 import com.guenmaru.monolithagent.model.ChatMessage
 import com.guenmaru.monolithagent.model.ChatSession
@@ -18,6 +21,9 @@ import com.guenmaru.monolithagent.model.InteractionMode
 import com.guenmaru.monolithagent.model.MessageRole
 import com.guenmaru.monolithagent.model.ModelInventory
 import com.guenmaru.monolithagent.model.ModelPaths
+import com.guenmaru.monolithagent.schedule.ScheduleManager
+import com.guenmaru.monolithagent.schedule.ScheduleRepository
+import com.guenmaru.monolithagent.schedule.ScheduledTask
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -35,8 +41,14 @@ data class MonolithUiState(
     val isInitializing: Boolean = false,
     val llmReady: Boolean = false,
     val llmBackend: String = "NONE",
-    val maxContextTokens: Int = 4096,
+    val maxContextTokens: Int = 8192,
+    val ttsEngineMode: TtsEngineMode = TtsEngineMode.ANDROID,
     val ttsSpeakerId: Int = SherpaVoiceEngine.DEFAULT_JP_SPEAKER_ID,
+    val ttsSpeechRate: Float = 1.05f,
+    val androidTtsReady: Boolean = false,
+    val systemPrompt: String = AppSettingsRepository.DEFAULT_SYSTEM_PROMPT,
+    val enabledToolIds: Set<String> = ToolCatalog.defaultEnabledIds,
+    val scheduledTasks: List<ScheduledTask> = emptyList(),
     val voiceReady: Boolean = false,
     val statusBanner: String = "モデルをスキャン中...",
     val sessions: List<ChatSession> = emptyList(),
@@ -47,18 +59,26 @@ data class MonolithUiState(
     val voiceState: VoiceState = VoiceState.IDLE,
     val isVoiceModeActive: Boolean = false,
     val showSetupDialog: Boolean = false,
+    val showSettingsScreen: Boolean = false,
     val recentToolLog: String? = null
 )
 
 class MonolithViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val prefs = application.getSharedPreferences("monolith_prefs", Context.MODE_PRIVATE)
+    private val settingsRepo = AppSettingsRepository(application)
     private val sessionRepo = SessionRepository(application)
-    private val initialSpeakerId = prefs.getInt(KEY_TTS_SPEAKER_ID, SherpaVoiceEngine.DEFAULT_JP_SPEAKER_ID)
+    private val scheduleRepo = ScheduleRepository(application)
+    private val initialSettings = settingsRepo.load()
+
     private val _uiState = MutableStateFlow(
         MonolithUiState(
-            maxContextTokens = prefs.getInt(KEY_MAX_TOKENS, 4096),
-            ttsSpeakerId = initialSpeakerId
+            maxContextTokens = initialSettings.maxContextTokens,
+            ttsEngineMode = initialSettings.ttsEngineMode,
+            ttsSpeakerId = initialSettings.ttsSpeakerId,
+            ttsSpeechRate = initialSettings.ttsSpeechRate,
+            systemPrompt = initialSettings.systemPrompt,
+            enabledToolIds = initialSettings.enabledToolIds,
+            scheduledTasks = scheduleRepo.loadAll()
         )
     )
     val uiState: StateFlow<MonolithUiState> = _uiState.asStateFlow()
@@ -79,9 +99,12 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             state.copy(recentToolLog = log, messages = updatedMsgs)
         }
     }
+
     private val voiceEngine = SherpaVoiceEngine()
+    private val androidTts = AndroidTtsEngine(application)
     private val voiceController = VoicePipelineController(
         voiceEngine = voiceEngine,
+        androidTts = androidTts,
         scope = viewModelScope,
         onStateChanged = { state ->
             _uiState.update { it.copy(voiceState = state) }
@@ -97,12 +120,21 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             sendUserMessage(transcript, InteractionMode.VOICE)
         }
     ).apply {
-        ttsSpeakerId = initialSpeakerId
+        ttsEngineMode = initialSettings.ttsEngineMode
+        ttsSpeakerId = initialSettings.ttsSpeakerId
+        ttsSpeed = initialSettings.ttsSpeechRate
     }
 
     private var activeGenJob: Job? = null
 
     init {
+        androidTts.initialize { ready ->
+            _uiState.update { state ->
+                val ttsOk = ready || voiceEngine.isTtsReady
+                val voiceOk = state.llmReady && voiceEngine.isVadReady && voiceEngine.isSttReady && ttsOk
+                state.copy(androidTtsReady = ready, voiceReady = voiceOk)
+            }
+        }
         loadSavedSessionsAndBoot()
     }
 
@@ -121,22 +153,179 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         refreshAndInitializeModels()
     }
 
+    fun refreshSchedulesAndSessions() {
+        val loadedSessions = sessionRepo.loadAll()
+        val loadedTasks = scheduleRepo.loadAll()
+        _uiState.update { state ->
+            val merged = if (loadedSessions.isEmpty()) state.sessions else loadedSessions
+            state.copy(sessions = merged, scheduledTasks = loadedTasks)
+        }
+    }
+
     fun setMaxContextTokens(tokens: Int) {
         if (tokens == _uiState.value.maxContextTokens) return
-        prefs.edit().putInt(KEY_MAX_TOKENS, tokens).apply()
+        settingsRepo.saveMaxContextTokens(tokens)
         _uiState.update { it.copy(maxContextTokens = tokens) }
         refreshAndInitializeModels()
     }
 
+    fun setTtsEngineMode(mode: TtsEngineMode) {
+        settingsRepo.saveTtsEngineMode(mode)
+        voiceController.ttsEngineMode = mode
+        _uiState.update { it.copy(ttsEngineMode = mode, statusBanner = "TTSエンジン: ${mode.label}") }
+    }
+
     fun setTtsSpeakerId(speakerId: Int) {
-        prefs.edit().putInt(KEY_TTS_SPEAKER_ID, speakerId).apply()
+        settingsRepo.saveTtsSpeakerId(speakerId)
         voiceController.ttsSpeakerId = speakerId
-        _uiState.update { it.copy(ttsSpeakerId = speakerId, statusBanner = "TTS話者を切替 (sid=$speakerId)") }
+        _uiState.update { it.copy(ttsSpeakerId = speakerId, statusBanner = "Kokoro話者: #$speakerId") }
+    }
+
+    fun setTtsSpeechRate(rate: Float) {
+        val clamped = rate.coerceIn(0.6f, 1.8f)
+        settingsRepo.saveTtsSpeechRate(clamped)
+        voiceController.ttsSpeed = clamped
+        _uiState.update { it.copy(ttsSpeechRate = clamped) }
+    }
+
+    fun testSpeakTts() {
+        val state = _uiState.value
+        val sample = "モノリスエージェントの音声テストです。聞こえていますか？"
+        viewModelScope.launch(Dispatchers.IO) {
+            if (state.ttsEngineMode == TtsEngineMode.ANDROID) {
+                val ok = androidTts.speakImmediate(sample, state.ttsSpeechRate)
+                _uiState.update {
+                    it.copy(statusBanner = if (ok) "Android標準TTSでテスト再生中" else "Android標準TTSが利用できません")
+                }
+            } else {
+                val generated = runCatching {
+                    voiceEngine.synthesize(sample, state.ttsSpeakerId, state.ttsSpeechRate)
+                }.getOrNull()
+                if (generated != null && generated.samples.isNotEmpty()) {
+                    _uiState.update { it.copy(statusBanner = "Kokoro (#${state.ttsSpeakerId}) 合成成功 (${generated.samples.size} samples)") }
+                    // Play directly via temporary AudioTrack
+                    playOneShotSamples(generated.samples, voiceEngine.ttsSampleRate)
+                } else {
+                    _uiState.update { it.copy(statusBanner = "Kokoro合成失敗 → Android標準TTSを推奨") }
+                }
+            }
+        }
+    }
+
+    private fun playOneShotSamples(samples: FloatArray, sampleRate: Int) {
+        runCatching {
+            val minBuf = android.media.AudioTrack.getMinBufferSize(
+                sampleRate,
+                android.media.AudioFormat.CHANNEL_OUT_MONO,
+                android.media.AudioFormat.ENCODING_PCM_FLOAT
+            ).coerceAtLeast(sampleRate / 5 * 4)
+            val track = android.media.AudioTrack.Builder()
+                .setAudioAttributes(
+                    android.media.AudioAttributes.Builder()
+                        .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                        .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .setAudioFormat(
+                    android.media.AudioFormat.Builder()
+                        .setEncoding(android.media.AudioFormat.ENCODING_PCM_FLOAT)
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(android.media.AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(minBuf)
+                .setTransferMode(android.media.AudioTrack.MODE_STREAM)
+                .build()
+            track.setVolume(android.media.AudioTrack.getMaxVolume())
+            track.play()
+            track.write(samples, 0, samples.size, android.media.AudioTrack.WRITE_BLOCKING)
+            track.stop()
+            track.release()
+        }
+    }
+
+    fun saveSystemPrompt(newPrompt: String) {
+        val clean = newPrompt.trim().ifBlank { AppSettingsRepository.DEFAULT_SYSTEM_PROMPT }
+        settingsRepo.saveSystemPrompt(clean)
+        _uiState.update { it.copy(systemPrompt = clean, statusBanner = "システムプロンプトを保存しました") }
+        applyConversationSettings()
+    }
+
+    fun resetSystemPromptToDefault() {
+        saveSystemPrompt(AppSettingsRepository.DEFAULT_SYSTEM_PROMPT)
+    }
+
+    fun toggleTool(toolId: String, enabled: Boolean) {
+        val updated = if (enabled) {
+            _uiState.value.enabledToolIds + toolId
+        } else {
+            _uiState.value.enabledToolIds - toolId
+        }
+        settingsRepo.saveEnabledTools(updated)
+        _uiState.update { it.copy(enabledToolIds = updated) }
+        applyConversationSettings()
+    }
+
+    fun setAllToolsEnabled(enabled: Boolean) {
+        val updated = if (enabled) ToolCatalog.allIds else emptySet()
+        settingsRepo.saveEnabledTools(updated)
+        _uiState.update { it.copy(enabledToolIds = updated) }
+        applyConversationSettings()
+    }
+
+    private fun applyConversationSettings() {
+        val state = _uiState.value
+        if (!state.llmReady || state.isGenerating) return
+        viewModelScope.launch {
+            llmManager.resetConversation(
+                history = state.messages,
+                systemPrompt = state.systemPrompt,
+                enabledToolIds = state.enabledToolIds
+            )
+        }
+    }
+
+    // ---- Scheduled Tasks ----
+    fun addScheduledTask(name: String, prompt: String, intervalMinutes: Long) {
+        val cleanPrompt = prompt.trim()
+        if (cleanPrompt.isEmpty()) return
+        val task = ScheduledTask(
+            name = name.trim().ifBlank { cleanPrompt.take(18) },
+            prompt = cleanPrompt,
+            intervalMinutes = intervalMinutes.coerceAtLeast(15L),
+            enabled = true
+        )
+        val updated = listOf(task) + _uiState.value.scheduledTasks
+        scheduleRepo.saveAll(updated)
+        ScheduleManager.syncTask(getApplication(), task)
+        _uiState.update { it.copy(scheduledTasks = updated, statusBanner = "定期タスクを追加しました") }
+    }
+
+    fun toggleScheduledTask(taskId: String, enabled: Boolean) {
+        val updated = _uiState.value.scheduledTasks.map { t ->
+            if (t.id == taskId) t.copy(enabled = enabled) else t
+        }
+        scheduleRepo.saveAll(updated)
+        updated.firstOrNull { it.id == taskId }?.let { ScheduleManager.syncTask(getApplication(), it) }
+        _uiState.update { it.copy(scheduledTasks = updated) }
+    }
+
+    fun deleteScheduledTask(taskId: String) {
+        ScheduleManager.cancelTask(getApplication(), taskId)
+        val updated = _uiState.value.scheduledTasks.filterNot { it.id == taskId }
+        scheduleRepo.saveAll(updated)
+        _uiState.update { it.copy(scheduledTasks = updated) }
+    }
+
+    fun runScheduledTaskNow(taskId: String) {
+        ScheduleManager.runNow(getApplication(), taskId)
+        _uiState.update { it.copy(statusBanner = "定期タスクをバックグラウンドで実行開始しました") }
     }
 
     fun refreshAndInitializeModels() {
         viewModelScope.launch(Dispatchers.IO) {
-            val targetTokens = _uiState.value.maxContextTokens
+            val stateSnap = _uiState.value
+            val targetTokens = stateSnap.maxContextTokens
             _uiState.update { it.copy(isInitializing = true, statusBanner = "端末内モデルを確認中...") }
             val inv = ModelPaths.scan(getApplication())
             _uiState.update { it.copy(inventory = inv) }
@@ -151,7 +340,9 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     modelFile = inv.llmModelFile!!,
                     preferGpu = true,
                     maxNumTokens = targetTokens,
-                    initialHistory = _uiState.value.messages
+                    systemPrompt = stateSnap.systemPrompt,
+                    enabledToolIds = stateSnap.enabledToolIds,
+                    initialHistory = stateSnap.messages
                 )
                 res.onSuccess { chosen ->
                     llmOk = true
@@ -169,13 +360,10 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 if (banner.isEmpty()) banner = "音声エンジン初期化エラー: ${err.message}"
             }
 
-            val voiceOk = llmOk && voiceEngine.isVadReady && voiceEngine.isSttReady && voiceEngine.isTtsReady
-            if (banner.isEmpty()) {
-                banner = when {
-                    voiceOk -> ""
-                    llmOk -> ""
-                    else -> "モデルを配置してください"
-                }
+            val ttsOk = androidTts.isReady || voiceEngine.isTtsReady
+            val voiceOk = llmOk && voiceEngine.isVadReady && voiceEngine.isSttReady && ttsOk
+            if (banner.isEmpty() && !llmOk) {
+                banner = "モデルを配置してください"
             }
 
             _uiState.update {
@@ -205,7 +393,11 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 )
             }
             if (_uiState.value.llmReady) {
-                llmManager.resetConversation(emptyList())
+                llmManager.resetConversation(
+                    history = emptyList(),
+                    systemPrompt = _uiState.value.systemPrompt,
+                    enabledToolIds = _uiState.value.enabledToolIds
+                )
             }
         }
     }
@@ -225,7 +417,11 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 )
             }
             if (_uiState.value.llmReady) {
-                llmManager.resetConversation(target.messages)
+                llmManager.resetConversation(
+                    history = target.messages,
+                    systemPrompt = _uiState.value.systemPrompt,
+                    enabledToolIds = _uiState.value.enabledToolIds
+                )
             }
         }
     }
@@ -233,9 +429,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
     fun deleteSession(sessionId: String) {
         viewModelScope.launch {
             val wasActive = _uiState.value.activeSessionId == sessionId
-            if (wasActive) {
-                stopGeneration()
-            }
+            if (wasActive) stopGeneration()
             sessionRepo.delete(sessionId)
             val remaining = _uiState.value.sessions.filterNot { it.id == sessionId }
             if (remaining.isEmpty()) {
@@ -250,7 +444,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     )
                 }
                 if (_uiState.value.llmReady) {
-                    llmManager.resetConversation(emptyList())
+                    llmManager.resetConversation(emptyList(), _uiState.value.systemPrompt, _uiState.value.enabledToolIds)
                 }
             } else if (wasActive) {
                 val next = remaining.first()
@@ -264,7 +458,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     )
                 }
                 if (_uiState.value.llmReady) {
-                    llmManager.resetConversation(next.messages)
+                    llmManager.resetConversation(next.messages, _uiState.value.systemPrompt, _uiState.value.enabledToolIds)
                 }
             } else {
                 _uiState.update { it.copy(sessions = remaining) }
@@ -272,15 +466,47 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    /**
+     * Edit or re-run from a specific user message: truncates subsequent turns, resets LLM context, and resends.
+     */
+    fun rerunFromUserMessage(messageId: String, editedText: String? = null) {
+        val state = _uiState.value
+        if (!state.llmReady) return
+        val idx = state.messages.indexOfFirst { it.id == messageId && it.role == MessageRole.USER }
+        if (idx < 0) return
+
+        val targetMsg = state.messages[idx]
+        val finalPrompt = (editedText ?: targetMsg.text).trim()
+        if (finalPrompt.isEmpty()) return
+
+        val preceding = state.messages.take(idx)
+        viewModelScope.launch {
+            stopGeneration()
+            _uiState.update {
+                it.copy(
+                    messages = preceding,
+                    activeSessionTitle = if (preceding.isEmpty()) finalPrompt.replace("\n", " ").take(28) else it.activeSessionTitle,
+                    recentToolLog = null
+                )
+            }
+            llmManager.resetConversation(
+                history = preceding,
+                systemPrompt = _uiState.value.systemPrompt,
+                enabledToolIds = _uiState.value.enabledToolIds
+            )
+            sendUserMessage(finalPrompt, InteractionMode.TEXT)
+        }
+    }
+
     fun buildSessionExportMarkdown(): String {
         val state = _uiState.value
         val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.JAPAN)
         val sb = StringBuilder()
-        sb.appendLine("# Monolith Agent Session Log")
+        sb.appendLine("# MonolithAgent Session Log")
         sb.appendLine("- Title: ${state.activeSessionTitle}")
         sb.appendLine("- Session ID: ${state.activeSessionId}")
         sb.appendLine("- Exported: ${fmt.format(Date())}")
-        sb.appendLine("- Backend: ${state.llmBackend} / Context: ${state.maxContextTokens} tokens / TTS sid: ${state.ttsSpeakerId}")
+        sb.appendLine("- Backend: ${state.llmBackend} / Context: ${state.maxContextTokens} / TTS: ${state.ttsEngineMode.label} (#${state.ttsSpeakerId})")
         sb.appendLine()
         for (msg in state.messages) {
             val roleLabel = when (msg.role) {
@@ -292,9 +518,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             sb.appendLine("## $roleLabel$modeTag (${fmt.format(Date(msg.timestampMs))})")
             if (msg.toolLogs.isNotEmpty()) {
                 sb.appendLine("### Tool Calls")
-                for (log in msg.toolLogs) {
-                    sb.appendLine("- `$log`")
-                }
+                for (log in msg.toolLogs) sb.appendLine("- `$log`")
                 sb.appendLine()
             }
             if (msg.thought.isNotBlank()) {
@@ -330,11 +554,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         if (!outDir.exists()) outDir.mkdirs()
         val outFile = File(outDir, fileName)
         runCatching { outFile.writeText(markdown, Charsets.UTF_8) }
-        val displayPath = if (hasAllFiles) {
-            "Documents/MonolithLogs/$fileName"
-        } else {
-            "filesDir/exports/$fileName"
-        }
+        val displayPath = if (hasAllFiles) "Documents/MonolithLogs/$fileName" else "filesDir/exports/$fileName"
         _uiState.update { it.copy(statusBanner = "履歴を出力: $displayPath") }
         return markdown to displayPath
     }
@@ -345,7 +565,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
 
         activeGenJob?.cancel()
         llmManager.cancelActiveGeneration()
-        if (mode == InteractionMode.VOICE) {
+        if (voiceController.isRunning) {
             voiceController.interruptOutput()
         }
 
@@ -375,11 +595,8 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         }
         persistActiveSession()
 
-        val voiceEpoch = if (mode == InteractionMode.VOICE && _uiState.value.isVoiceModeActive) {
-            voiceController.markGenerationStarted()
-        } else {
-            -1
-        }
+        // Always allocate a voice epoch so toggling voice mode ON/OFF mid-stream works seamlessly
+        val voiceEpoch = voiceController.markGenerationStarted()
         val chunker = SentenceChunker()
 
         activeGenJob = viewModelScope.launch(Dispatchers.Default) {
@@ -396,7 +613,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                         val combined = (msg.text + delta).replace(Regex("^\\[VOICE_MODE\\]\\s*"), "")
                         msg.copy(text = combined)
                     }
-                    if (voiceEpoch >= 0) {
+                    if (voiceController.isRunning) {
                         for (clause in chunker.append(delta)) {
                             voiceController.enqueueSpeechClause(voiceEpoch, clause)
                         }
@@ -404,7 +621,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 }
             )
 
-            if (voiceEpoch >= 0) {
+            if (voiceController.isRunning) {
                 chunker.flush()?.let { tail ->
                     voiceController.enqueueSpeechClause(voiceEpoch, tail)
                 }
@@ -431,6 +648,9 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    /**
+     * Freely toggles Voice Mode ON/OFF at any time — NEVER cancels ongoing LLM text generation.
+     */
     fun toggleVoiceMode(hasAudioPermission: Boolean) {
         if (!hasAudioPermission) {
             _uiState.update { it.copy(statusBanner = "マイク権限を許可してください") }
@@ -438,29 +658,28 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         }
         if (_uiState.value.isVoiceModeActive) {
             voiceController.stop()
-            llmManager.cancelActiveGeneration()
             _uiState.update {
                 it.copy(
                     isVoiceModeActive = false,
                     voiceState = VoiceState.IDLE,
-                    statusBanner = "音声モードを停止しました"
+                    statusBanner = ""
                 )
             }
         } else {
-            if (!_uiState.value.voiceReady) {
+            if (!voiceEngine.isVadReady || !voiceEngine.isSttReady) {
                 _uiState.update {
                     it.copy(
                         showSetupDialog = true,
-                        statusBanner = "音声モデルが未配置です"
+                        statusBanner = "VAD/STTモデルが未配置です"
                     )
                 }
                 return
             }
-            val started = voiceController.start()
+            val started = voiceController.start(currentlyGenerating = _uiState.value.isGenerating)
             _uiState.update {
                 it.copy(
                     isVoiceModeActive = started,
-                    statusBanner = if (started) "音声モード稼働中（Barge-in有効）" else "音声パイプライン開始失敗"
+                    statusBanner = if (started) "" else "音声パイプライン開始失敗"
                 )
             }
         }
@@ -482,6 +701,11 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
 
     fun setShowSetupDialog(show: Boolean) {
         _uiState.update { it.copy(showSetupDialog = show) }
+    }
+
+    fun setShowSettingsScreen(show: Boolean) {
+        if (show) refreshSchedulesAndSessions()
+        _uiState.update { it.copy(showSettingsScreen = show, showSetupDialog = false) }
     }
 
     private fun updateAssistantMessage(id: String, transform: (ChatMessage) -> ChatMessage) {
@@ -514,13 +738,9 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
 
     override fun onCleared() {
         voiceController.stop()
+        androidTts.release()
         voiceEngine.release()
         viewModelScope.launch { llmManager.close() }
         super.onCleared()
-    }
-
-    companion object {
-        private const val KEY_MAX_TOKENS = "max_context_tokens"
-        private const val KEY_TTS_SPEAKER_ID = "tts_speaker_id"
     }
 }

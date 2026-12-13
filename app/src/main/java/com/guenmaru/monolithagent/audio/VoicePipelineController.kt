@@ -6,6 +6,7 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import com.guenmaru.monolithagent.data.TtsEngineMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -26,13 +27,13 @@ enum class VoiceState {
 }
 
 /**
- * Full-duplex voice pipeline:
- *   AudioRecord (16 kHz PCM16, VOICE_COMMUNICATION for hardware AEC)
- *   -> Silero VAD -> SenseVoiceSmall STT -> LLM -> SentenceChunker -> sherpa-onnx TTS -> AudioTrack (USAGE_MEDIA)
- * While TTS is playing or LLM is streaming, VAD remains active for instant Barge-in cancellation.
+ * Full-duplex voice pipeline supporting both Android built-in TTS (default, reliable Japanese)
+ * and Kokoro ONNX TTS (with automatic fallback to Android TTS if Kokoro returns empty audio).
+ * Can be toggled ON/OFF freely during active LLM generation without cancelling generation.
  */
 class VoicePipelineController(
     private val voiceEngine: SherpaVoiceEngine,
+    private val androidTts: AndroidTtsEngine,
     private val scope: CoroutineScope,
     private val onStateChanged: (VoiceState) -> Unit,
     private val onBargeIn: () -> Unit,
@@ -50,20 +51,25 @@ class VoicePipelineController(
     private var audioTrack: AudioTrack? = null
 
     @Volatile
+    var ttsEngineMode: TtsEngineMode = TtsEngineMode.ANDROID
+    @Volatile
     var ttsSpeakerId: Int = SherpaVoiceEngine.DEFAULT_JP_SPEAKER_ID
     @Volatile
-    var ttsSpeed: Float = 1.02f
+    var ttsSpeed: Float = 1.05f
+
+    val isRunning: Boolean get() = running.get()
 
     @SuppressLint("MissingPermission")
-    fun start(): Boolean {
+    fun start(currentlyGenerating: Boolean = false): Boolean {
         if (!voiceEngine.isVadReady || !voiceEngine.isSttReady) return false
         if (!running.compareAndSet(false, true)) return true
 
         val channel = Channel<Pair<Int, String>>(Channel.UNLIMITED)
         ttsChannel = channel
-        onStateChanged(VoiceState.LISTENING)
+        speakingOrGenerating.set(currentlyGenerating)
+        onStateChanged(if (currentlyGenerating) VoiceState.THINKING else VoiceState.LISTENING)
 
-        ttsJob = scope.launch(Dispatchers.Default) {
+        ttsJob = scope.launch(Dispatchers.IO) {
             runTtsPlaybackLoop(channel)
         }
 
@@ -73,6 +79,9 @@ class VoicePipelineController(
         return true
     }
 
+    /**
+     * Stops mic & TTS playback only. Never cancels ongoing LLM text generation.
+     */
     fun stop() {
         if (!running.compareAndSet(true, false)) return
         interruptOutput()
@@ -86,9 +95,12 @@ class VoicePipelineController(
     }
 
     fun markGenerationStarted(): Int {
-        speakingOrGenerating.set(true)
-        onStateChanged(VoiceState.THINKING)
-        return activeGenerationEpoch.incrementAndGet()
+        val epoch = activeGenerationEpoch.incrementAndGet()
+        if (running.get()) {
+            speakingOrGenerating.set(true)
+            onStateChanged(VoiceState.THINKING)
+        }
+        return epoch
     }
 
     fun enqueueSpeechClause(epoch: Int, clause: String) {
@@ -100,7 +112,11 @@ class VoicePipelineController(
 
     fun markGenerationFinished(epoch: Int) {
         if (epoch == activeGenerationEpoch.get() && running.get()) {
-            if (audioTrack?.playState != AudioTrack.PLAYSTATE_PLAYING) {
+            val chEmpty = ttsChannel?.isEmpty ?: true
+            val trackStopped = audioTrack?.playState != AudioTrack.PLAYSTATE_PLAYING
+            if (chEmpty && trackStopped && !speakingOrGenerating.get()) {
+                onStateChanged(VoiceState.LISTENING)
+            } else if (chEmpty && trackStopped) {
                 speakingOrGenerating.set(false)
                 onStateChanged(VoiceState.LISTENING)
             }
@@ -114,6 +130,7 @@ class VoicePipelineController(
         if (ch != null) {
             while (ch.tryReceive().isSuccess) { /* discard */ }
         }
+        androidTts.stop()
         audioTrack?.let { track ->
             runCatching {
                 if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
@@ -127,7 +144,7 @@ class VoicePipelineController(
     @SuppressLint("MissingPermission")
     private fun runMicVadLoop() {
         val sampleRate = 16000
-        val windowSamples = 512 // 32 ms Silero VAD frame
+        val windowSamples = 512
         val minBufBytes = AudioRecord.getMinBufferSize(
             sampleRate,
             AudioFormat.CHANNEL_IN_MONO,
@@ -167,7 +184,7 @@ class VoicePipelineController(
 
                 if (vad.isSpeechDetected()) {
                     consecutiveSpeechFrames++
-                    if (speakingOrGenerating.get() && consecutiveSpeechFrames >= 5) {
+                    if (speakingOrGenerating.get() && consecutiveSpeechFrames >= 6) {
                         interruptOutput()
                         onBargeIn()
                         onStateChanged(VoiceState.LISTENING)
@@ -198,15 +215,67 @@ class VoicePipelineController(
 
     @OptIn(ExperimentalCoroutinesApi::class)
     private suspend fun runTtsPlaybackLoop(channel: Channel<Pair<Int, String>>) {
-        val sampleRate = voiceEngine.ttsSampleRate
+        var track: AudioTrack? = null
+        try {
+            for ((epoch, clause) in channel) {
+                if (!running.get() || epoch != activeGenerationEpoch.get()) continue
+
+                speakingOrGenerating.set(true)
+                onStateChanged(VoiceState.SPEAKING)
+
+                val useAndroid = ttsEngineMode == TtsEngineMode.ANDROID || !voiceEngine.isTtsReady
+                var played = false
+
+                if (!useAndroid) {
+                    val generated = runCatching {
+                        voiceEngine.synthesize(clause, ttsSpeakerId, ttsSpeed)
+                    }.getOrNull()
+                    if (generated != null && generated.samples.isNotEmpty() && running.get() && epoch == activeGenerationEpoch.get()) {
+                        val activeTrack = track ?: buildAudioTrack(voiceEngine.ttsSampleRate).also {
+                            track = it
+                            audioTrack = it
+                        }
+                        if (activeTrack.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                            activeTrack.play()
+                        }
+                        val samples = normalizeLoudness(generated.samples)
+                        val chunkSize = (voiceEngine.ttsSampleRate / 25).coerceAtLeast(512)
+                        var offset = 0
+                        while (offset < samples.size && running.get() && epoch == activeGenerationEpoch.get()) {
+                            val count = minOf(chunkSize, samples.size - offset)
+                            activeTrack.write(samples, offset, count, AudioTrack.WRITE_BLOCKING)
+                            offset += count
+                        }
+                        played = true
+                    }
+                }
+
+                // Primary path for ANDROID mode, or automatic fallback when Kokoro produced empty audio
+                if (!played && running.get() && epoch == activeGenerationEpoch.get() && androidTts.isReady) {
+                    androidTts.speakBlocking(clause, ttsSpeed)
+                }
+
+                if (epoch == activeGenerationEpoch.get() && channel.isEmpty && running.get()) {
+                    speakingOrGenerating.set(false)
+                    onStateChanged(VoiceState.LISTENING)
+                }
+            }
+        } finally {
+            androidTts.stop()
+            runCatching { track?.stop() }
+            runCatching { track?.release() }
+            audioTrack = null
+        }
+    }
+
+    private fun buildAudioTrack(sampleRate: Int): AudioTrack {
         val minBuf = AudioTrack.getMinBufferSize(
             sampleRate,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_FLOAT
         ).coerceAtLeast(sampleRate / 5 * 4)
 
-        // Use USAGE_MEDIA so audio routes to main loudspeaker at full media volume (not earpiece)
-        val track = AudioTrack.Builder()
+        return AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -222,41 +291,9 @@ class VoicePipelineController(
             )
             .setBufferSizeInBytes(minBuf)
             .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
-
-        track.setVolume(AudioTrack.getMaxVolume())
-        audioTrack = track
-        try {
-            for ((epoch, clause) in channel) {
-                if (!running.get() || epoch != activeGenerationEpoch.get()) continue
-                val generated = voiceEngine.synthesize(clause, ttsSpeakerId, ttsSpeed) ?: continue
-                if (!running.get() || epoch != activeGenerationEpoch.get()) continue
-
-                speakingOrGenerating.set(true)
-                onStateChanged(VoiceState.SPEAKING)
-                if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                    track.play()
-                }
-
-                val samples = normalizeLoudness(generated.samples)
-                val chunkSize = (sampleRate / 25).coerceAtLeast(512)
-                var offset = 0
-                while (offset < samples.size && running.get() && epoch == activeGenerationEpoch.get()) {
-                    val count = minOf(chunkSize, samples.size - offset)
-                    track.write(samples, offset, count, AudioTrack.WRITE_BLOCKING)
-                    offset += count
-                }
-
-                if (epoch == activeGenerationEpoch.get() && channel.isEmpty && running.get()) {
-                    speakingOrGenerating.set(false)
-                    onStateChanged(VoiceState.LISTENING)
-                }
+            .build().apply {
+                setVolume(AudioTrack.getMaxVolume())
             }
-        } finally {
-            runCatching { track.stop() }
-            runCatching { track.release() }
-            audioTrack = null
-        }
     }
 
     private fun normalizeLoudness(input: FloatArray): FloatArray {

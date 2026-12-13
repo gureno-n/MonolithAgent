@@ -12,7 +12,13 @@ import android.os.Looper
 import com.google.ai.edge.litertlm.Tool
 import com.google.ai.edge.litertlm.ToolParam
 import com.google.ai.edge.litertlm.ToolSet
+import org.json.JSONArray
+import java.io.BufferedReader
 import java.io.File
+import java.io.InputStreamReader
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -21,15 +27,147 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Local Android toolset exposed to LiteRT-LM via Function Calling.
- * Covers: Full Internal Storage (/storage/emulated/0) file & folder operations,
- * Clipboard, Android Intents, and Termux RUN_COMMAND bridge.
+ * Factory that builds ONLY the enabled individual ToolSet wrappers so disabled tools
+ * consume zero tokens in LiteRT-LM's prompt context.
  */
-class MonolithToolSet(
+object MonolithToolRegistry {
+    fun buildEnabledTools(
+        appContext: Context,
+        enabledToolIds: Set<String>,
+        onToolLog: (String) -> Unit = {}
+    ): List<ToolSet> {
+        val core = MonolithToolCore(appContext, onToolLog)
+        val result = mutableListOf<ToolSet>()
+        if ("webSearch" in enabledToolIds) result += WebSearchTool(core)
+        if ("listFiles" in enabledToolIds) result += ListFilesTool(core)
+        if ("createDirectory" in enabledToolIds) result += CreateDirectoryTool(core)
+        if ("moveFileOrFolder" in enabledToolIds) result += MoveFileTool(core)
+        if ("moveMultiple" in enabledToolIds) result += MoveMultipleTool(core)
+        if ("copyFileOrFolder" in enabledToolIds) result += CopyFileTool(core)
+        if ("readTextFile" in enabledToolIds) result += ReadTextFileTool(core)
+        if ("writeTextFile" in enabledToolIds) result += WriteTextFileTool(core)
+        if ("searchFiles" in enabledToolIds) result += SearchFilesTool(core)
+        if ("deleteFile" in enabledToolIds) result += DeleteFileTool(core)
+        if ("copyToClipboard" in enabledToolIds) result += CopyClipboardTool(core)
+        if ("readClipboard" in enabledToolIds) result += ReadClipboardTool(core)
+        if ("openUrl" in enabledToolIds) result += OpenUrlTool(core)
+        if ("runTermuxCommand" in enabledToolIds) result += TermuxTool(core)
+        return result
+    }
+}
+
+class WebSearchTool(private val core: MonolithToolCore) : ToolSet {
+    @Tool(description = "Search the web for up-to-date information, news, facts, or documentation. Returns top titles, URLs, and snippets.")
+    fun webSearch(
+        @ToolParam(description = "Search query in Japanese or English.") query: String,
+        @ToolParam(description = "Maximum number of results to return (1 to 8, default 5).") maxResults: Int
+    ): Map<String, Any> = core.webSearch(query, maxResults)
+}
+
+class ListFilesTool(private val core: MonolithToolCore) : ToolSet {
+    @Tool(description = "List files and folders in Android internal storage (/storage/emulated/0). Pass empty string or relative path like 'Documents' or 'Download'.")
+    fun listFiles(
+        @ToolParam(description = "Relative path from internal storage root (e.g. '', 'Documents', 'Download') or absolute path.") path: String
+    ): Map<String, Any> = core.listFiles(path)
+}
+
+class CreateDirectoryTool(private val core: MonolithToolCore) : ToolSet {
+    @Tool(description = "Create a new directory (and any missing parent directories) in Android internal storage (/storage/emulated/0).")
+    fun createDirectory(
+        @ToolParam(description = "Relative path from /storage/emulated/0 (e.g. 'Documents/Archives') or absolute path.") path: String
+    ): Map<String, Any> = core.createDirectory(path)
+}
+
+class MoveFileTool(private val core: MonolithToolCore) : ToolSet {
+    @Tool(description = "Move or rename a single file or folder in Android internal storage (/storage/emulated/0). Safe to retry (returns already_moved if already at destination).")
+    fun moveFileOrFolder(
+        @ToolParam(description = "Source file or folder path relative to /storage/emulated/0.") sourcePath: String,
+        @ToolParam(description = "Destination path or existing target folder relative to /storage/emulated/0.") destinationPath: String
+    ): Map<String, Any> = core.moveFileOrFolder(sourcePath, destinationPath)
+}
+
+class MoveMultipleTool(private val core: MonolithToolCore) : ToolSet {
+    @Tool(description = "Move multiple files or folders into one destination directory in a single call. Prefer this when moving 2 or more items.")
+    fun moveMultiple(
+        @ToolParam(description = "Comma-separated source paths relative to /storage/emulated/0.") sourcePathsCsv: String,
+        @ToolParam(description = "Destination directory relative to /storage/emulated/0. Created automatically if missing.") destinationDir: String
+    ): Map<String, Any> = core.moveMultiple(sourcePathsCsv, destinationDir)
+}
+
+class CopyFileTool(private val core: MonolithToolCore) : ToolSet {
+    @Tool(description = "Copy a file or folder recursively in Android internal storage (/storage/emulated/0).")
+    fun copyFileOrFolder(
+        @ToolParam(description = "Source file or folder path relative to /storage/emulated/0.") sourcePath: String,
+        @ToolParam(description = "Destination path or existing target folder relative to /storage/emulated/0.") destinationPath: String
+    ): Map<String, Any> = core.copyFileOrFolder(sourcePath, destinationPath)
+}
+
+class ReadTextFileTool(private val core: MonolithToolCore) : ToolSet {
+    @Tool(description = "Read a UTF-8 text file (Markdown, txt, json, code, etc.) from Android internal storage.")
+    fun readTextFile(
+        @ToolParam(description = "Relative path from /storage/emulated/0 or absolute path.") path: String,
+        @ToolParam(description = "Maximum characters to return (default 8000, max 20000).") maxChars: Int
+    ): Map<String, Any> = core.readTextFile(path, maxChars)
+}
+
+class WriteTextFileTool(private val core: MonolithToolCore) : ToolSet {
+    @Tool(description = "Create, overwrite, or append to a UTF-8 text file in Android internal storage (/storage/emulated/0).")
+    fun writeTextFile(
+        @ToolParam(description = "Relative path from /storage/emulated/0 or absolute path.") path: String,
+        @ToolParam(description = "Text content to write.") content: String,
+        @ToolParam(description = "If true, append to the end of the file; if false, overwrite.") append: Boolean
+    ): Map<String, Any> = core.writeTextFile(path, content, append)
+}
+
+class SearchFilesTool(private val core: MonolithToolCore) : ToolSet {
+    @Tool(description = "Search for files or folders by name substring in Android internal storage.")
+    fun searchFiles(
+        @ToolParam(description = "Starting directory relative to /storage/emulated/0 (e.g. '' or 'Documents').") directory: String,
+        @ToolParam(description = "Case-insensitive filename substring to search for.") query: String
+    ): Map<String, Any> = core.searchFiles(directory, query)
+}
+
+class DeleteFileTool(private val core: MonolithToolCore) : ToolSet {
+    @Tool(description = "Delete a single file or empty directory in Android internal storage.")
+    fun deleteFile(
+        @ToolParam(description = "Relative path from /storage/emulated/0 or absolute path.") path: String
+    ): Map<String, Any> = core.deleteFile(path)
+}
+
+class CopyClipboardTool(private val core: MonolithToolCore) : ToolSet {
+    @Tool(description = "Copy text to the Android system clipboard.")
+    fun copyToClipboard(
+        @ToolParam(description = "Text to copy into the clipboard.") text: String
+    ): Map<String, Any> = core.copyToClipboard(text)
+}
+
+class ReadClipboardTool(private val core: MonolithToolCore) : ToolSet {
+    @Tool(description = "Read the current plain text from the Android system clipboard.")
+    fun readClipboard(): Map<String, Any> = core.readClipboard()
+}
+
+class OpenUrlTool(private val core: MonolithToolCore) : ToolSet {
+    @Tool(description = "Open an https URL in the default Android browser.")
+    fun openUrl(
+        @ToolParam(description = "Full https:// URL to open.") url: String
+    ): Map<String, Any> = core.openUrl(url)
+}
+
+class TermuxTool(private val core: MonolithToolCore) : ToolSet {
+    @Tool(description = "Run a command inside Termux via RUN_COMMAND intent (requires Termux allow-external-apps=true).")
+    fun runTermuxCommand(
+        @ToolParam(description = "Absolute executable path inside Termux, e.g. /data/data/com.termux/files/usr/bin/bash") commandPath: String,
+        @ToolParam(description = "Comma-separated command arguments, e.g. -c,date") argumentsCsv: String
+    ): Map<String, Any> = core.runTermuxCommand(commandPath, argumentsCsv)
+}
+
+/**
+ * Shared implementation for all local & web tools.
+ */
+class MonolithToolCore(
     private val appContext: Context,
     private val onToolLog: (String) -> Unit = {}
-) : ToolSet {
-
+) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val storageRoot: File
         get() = Environment.getExternalStorageDirectory()
@@ -63,10 +201,117 @@ class MonolithToolSet(
         return File(storageRoot, trimmed.removePrefix("./").removePrefix("/")).canonicalFile
     }
 
-    @Tool(description = "List files and folders in Android internal storage (/storage/emulated/0). Pass empty string or relative path like 'Documents' or 'Download'.")
-    fun listFiles(
-        @ToolParam(description = "Relative path from internal storage root (e.g. '', 'Documents', 'Download') or absolute path.") path: String
-    ): Map<String, Any> {
+    // ---- Web Search (DuckDuckGo HTML + Wikipedia JP fallback) ----
+    fun webSearch(query: String, maxResults: Int): Map<String, Any> {
+        val q = query.trim()
+        if (q.isEmpty()) return mapOf("status" to "error", "message" to "Empty query")
+        val limit = maxResults.coerceIn(1, 8)
+        return try {
+            val ddgResults = searchDuckDuckGo(q, limit)
+            if (ddgResults.isNotEmpty()) {
+                onToolLog("webSearch($q) -> OK (${ddgResults.size} hits)")
+                mapOf("status" to "ok", "source" to "duckduckgo", "query" to q, "results" to ddgResults)
+            } else {
+                val wikiResults = searchWikipedia(q, limit)
+                onToolLog("webSearch($q) -> OK (${wikiResults.size} wiki hits)")
+                mapOf("status" to "ok", "source" to "wikipedia", "query" to q, "results" to wikiResults)
+            }
+        } catch (t: Throwable) {
+            onToolLog("webSearch($q) -> ERR: ${t.message}")
+            mapOf("status" to "error", "message" to (t.message ?: "web search failed"))
+        }
+    }
+
+    private fun fetchHttpText(urlStr: String): String {
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 9000
+            readTimeout = 10000
+            instanceFollowRedirects = true
+            setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
+            setRequestProperty("Accept-Language", "ja,en-US;q=0.9,en;q=0.8")
+        }
+        return try {
+            val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
+            if (stream == null) "" else BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun searchDuckDuckGo(query: String, limit: Int): List<Map<String, String>> {
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val html = fetchHttpText("https://html.duckduckgo.com/html/?q=$encoded&kl=jp-jp")
+        if (html.isBlank()) return emptyList()
+
+        val linkRegex = Regex("""<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+        val snippetRegex = Regex("""<(?:a|div)[^>]*class="result__snippet"[^>]*>(.*?)</(?:a|div)>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+
+        val links = linkRegex.findAll(html).toList()
+        val snippets = snippetRegex.findAll(html).toList()
+        val results = mutableListOf<Map<String, String>>()
+
+        for (i in 0 until minOf(links.size, limit)) {
+            val rawUrl = unescapeHtml(links[i].groupValues[1])
+            val cleanUrl = extractDdgTargetUrl(rawUrl)
+            val title = stripTags(links[i].groupValues[2])
+            val snippet = if (i < snippets.size) stripTags(snippets[i].groupValues[1]) else ""
+            if (title.isNotBlank()) {
+                results += mapOf(
+                    "title" to title,
+                    "url" to cleanUrl,
+                    "snippet" to snippet.take(360)
+                )
+            }
+        }
+        return results
+    }
+
+    private fun searchWikipedia(query: String, limit: Int): List<Map<String, String>> {
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val json = fetchHttpText("https://ja.wikipedia.org/w/api.php?action=opensearch&search=$encoded&limit=$limit&format=json")
+        if (json.isBlank()) return emptyList()
+        val arr = JSONArray(json)
+        if (arr.length() < 4) return emptyList()
+        val titles = arr.getJSONArray(1)
+        val descs = arr.getJSONArray(2)
+        val urls = arr.getJSONArray(3)
+        val out = mutableListOf<Map<String, String>>()
+        for (i in 0 until titles.length()) {
+            out += mapOf(
+                "title" to titles.optString(i),
+                "url" to urls.optString(i),
+                "snippet" to descs.optString(i)
+            )
+        }
+        return out
+    }
+
+    private fun extractDdgTargetUrl(raw: String): String {
+        val uddg = Regex("""uddg=([^&]+)""").find(raw)?.groupValues?.get(1)
+        if (uddg != null) {
+            return runCatching { java.net.URLDecoder.decode(uddg, "UTF-8") }.getOrDefault(raw)
+        }
+        return if (raw.startsWith("//")) "https:$raw" else raw
+    }
+
+    private fun stripTags(html: String): String {
+        return unescapeHtml(html.replace(Regex("<[^>]+>"), " "))
+            .replace(Regex("\\s+"), " ")
+            .trim()
+    }
+
+    private fun unescapeHtml(s: String): String {
+        return s.replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&nbsp;", " ")
+    }
+
+    // ---- Storage & System Tools ----
+    fun listFiles(path: String): Map<String, Any> {
         if (!hasStorageAccess()) {
             onToolLog("listFiles($path) -> PERMISSION_REQUIRED")
             return permissionDeniedResult()
@@ -94,22 +339,14 @@ class MonolithToolSet(
                     )
                 }.orEmpty()
             onToolLog("listFiles($path) -> OK (${entries.size} items)")
-            mapOf(
-                "status" to "ok",
-                "path" to dir.absolutePath,
-                "count" to entries.size,
-                "entries" to entries
-            )
+            mapOf("status" to "ok", "path" to dir.absolutePath, "count" to entries.size, "entries" to entries)
         } catch (t: Throwable) {
             onToolLog("listFiles($path) -> ERR: ${t.message}")
             mapOf("status" to "error", "message" to (t.message ?: "list failed"))
         }
     }
 
-    @Tool(description = "Create a new directory (and any missing parent directories) in Android internal storage (/storage/emulated/0).")
-    fun createDirectory(
-        @ToolParam(description = "Relative path from /storage/emulated/0 (e.g. 'Documents/Archives') or absolute path.") path: String
-    ): Map<String, Any> {
+    fun createDirectory(path: String): Map<String, Any> {
         if (!hasStorageAccess()) {
             onToolLog("createDirectory($path) -> PERMISSION_REQUIRED")
             return permissionDeniedResult()
@@ -126,13 +363,9 @@ class MonolithToolSet(
                 }
             }
             val created = dir.mkdirs()
-            if (created) {
-                onToolLog("createDirectory($path) -> OK")
-                mapOf("status" to "ok", "alreadyExisted" to false, "path" to dir.absolutePath)
-            } else {
-                onToolLog("createDirectory($path) -> ERR")
-                mapOf("status" to "error", "message" to "Failed to create directory: ${dir.absolutePath}")
-            }
+            onToolLog("createDirectory($path) -> ${if (created) "OK" else "ERR"}")
+            if (created) mapOf("status" to "ok", "alreadyExisted" to false, "path" to dir.absolutePath)
+            else mapOf("status" to "error", "message" to "Failed to create directory: ${dir.absolutePath}")
         } catch (t: Throwable) {
             onToolLog("createDirectory($path) -> ERR: ${t.message}")
             mapOf("status" to "error", "message" to (t.message ?: "mkdir failed"))
@@ -142,21 +375,11 @@ class MonolithToolSet(
     private fun moveSingleInternal(sourcePath: String, destinationPath: String): Map<String, Any> {
         val src = resolveStoragePath(sourcePath)
         val rawDest = resolveStoragePath(destinationPath)
-        val target = if (rawDest.exists() && rawDest.isDirectory) {
-            File(rawDest, src.name)
-        } else {
-            rawDest
-        }
+        val target = if (rawDest.exists() && rawDest.isDirectory) File(rawDest, src.name) else rawDest
 
-        // Idempotent check: if source is already gone but target already exists, report already_moved
         if (!src.exists()) {
             if (target.exists()) {
-                return mapOf(
-                    "status" to "already_moved",
-                    "from" to src.absolutePath,
-                    "to" to target.absolutePath,
-                    "note" to "Already present at destination."
-                )
+                return mapOf("status" to "already_moved", "from" to src.absolutePath, "to" to target.absolutePath)
             }
             return mapOf("status" to "error", "message" to "Source not found: ${src.absolutePath}")
         }
@@ -174,23 +397,15 @@ class MonolithToolSet(
         }
 
         target.parentFile?.let { if (!it.exists()) it.mkdirs() }
-
         val moved = src.renameTo(target) || run {
             val copied = src.copyRecursively(target, overwrite = false)
             if (copied) src.deleteRecursively() else false
         }
-        return if (moved) {
-            mapOf("status" to "ok", "from" to src.absolutePath, "to" to target.absolutePath)
-        } else {
-            mapOf("status" to "error", "message" to "Failed to move ${src.absolutePath} to ${target.absolutePath}")
-        }
+        return if (moved) mapOf("status" to "ok", "from" to src.absolutePath, "to" to target.absolutePath)
+        else mapOf("status" to "error", "message" to "Failed to move ${src.absolutePath} to ${target.absolutePath}")
     }
 
-    @Tool(description = "Move or rename a single file or folder in Android internal storage (/storage/emulated/0). If destinationPath is an existing directory, moves inside it. Safe to retry (returns already_moved if already at destination).")
-    fun moveFileOrFolder(
-        @ToolParam(description = "Source file or folder path relative to /storage/emulated/0 (e.g. 'Download/MyFolder').") sourcePath: String,
-        @ToolParam(description = "Destination path or existing target folder relative to /storage/emulated/0 (e.g. 'Documents/Archives').") destinationPath: String
-    ): Map<String, Any> {
+    fun moveFileOrFolder(sourcePath: String, destinationPath: String): Map<String, Any> {
         if (!hasStorageAccess()) {
             onToolLog("move($sourcePath -> $destinationPath) -> PERMISSION_REQUIRED")
             return permissionDeniedResult()
@@ -205,27 +420,18 @@ class MonolithToolSet(
         }
     }
 
-    @Tool(description = "Move multiple files or folders into one destination directory in a single call. Prefer this over calling moveFileOrFolder repeatedly when moving 2 or more items.")
-    fun moveMultiple(
-        @ToolParam(description = "Comma-separated source paths relative to /storage/emulated/0, e.g. 'Download/A,Download/B,Download/C'.") sourcePathsCsv: String,
-        @ToolParam(description = "Destination directory relative to /storage/emulated/0, e.g. 'Documents/Archives'. Created automatically if missing.") destinationDir: String
-    ): Map<String, Any> {
+    fun moveMultiple(sourcePathsCsv: String, destinationDir: String): Map<String, Any> {
         if (!hasStorageAccess()) {
             onToolLog("moveMultiple -> PERMISSION_REQUIRED")
             return permissionDeniedResult()
         }
         return try {
             val destDirFile = resolveStoragePath(destinationDir)
-            if (!destDirFile.exists()) {
-                destDirFile.mkdirs()
-            }
-            val items = sourcePathsCsv.split(",", "、", "\n")
-                .map { it.trim() }
-                .filter { it.isNotEmpty() }
+            if (!destDirFile.exists()) destDirFile.mkdirs()
+            val items = sourcePathsCsv.split(",", "、", "\n").map { it.trim() }.filter { it.isNotEmpty() }
             val succeeded = mutableListOf<String>()
             val alreadyMoved = mutableListOf<String>()
             val failed = mutableListOf<Map<String, String>>()
-
             for (item in items) {
                 val r = moveSingleInternal(item, destDirFile.absolutePath)
                 when (r["status"]) {
@@ -248,11 +454,7 @@ class MonolithToolSet(
         }
     }
 
-    @Tool(description = "Copy a file or folder recursively in Android internal storage (/storage/emulated/0). If destinationPath is an existing directory, copies inside it.")
-    fun copyFileOrFolder(
-        @ToolParam(description = "Source file or folder path relative to /storage/emulated/0 or absolute path.") sourcePath: String,
-        @ToolParam(description = "Destination path or existing target folder relative to /storage/emulated/0.") destinationPath: String
-    ): Map<String, Any> {
+    fun copyFileOrFolder(sourcePath: String, destinationPath: String): Map<String, Any> {
         if (!hasStorageAccess()) {
             onToolLog("copy($sourcePath -> $destinationPath) -> PERMISSION_REQUIRED")
             return permissionDeniedResult()
@@ -264,33 +466,22 @@ class MonolithToolSet(
                 return mapOf("status" to "error", "message" to "Source not found: ${src.absolutePath}")
             }
             val rawDest = resolveStoragePath(destinationPath)
-            val target = if (rawDest.exists() && rawDest.isDirectory) {
-                File(rawDest, src.name)
-            } else {
-                rawDest
-            }
+            val target = if (rawDest.exists() && rawDest.isDirectory) File(rawDest, src.name) else rawDest
             if (src.isDirectory && target.canonicalPath.startsWith(src.canonicalPath + File.separator)) {
                 return mapOf("status" to "error", "message" to "Cannot copy a folder into itself")
             }
             target.parentFile?.let { if (!it.exists()) it.mkdirs() }
             val copied = src.copyRecursively(target, overwrite = false)
             onToolLog("copy($sourcePath -> $destinationPath) -> ${if (copied) "OK" else "ERR"}")
-            if (copied) {
-                mapOf("status" to "ok", "from" to src.absolutePath, "to" to target.absolutePath)
-            } else {
-                mapOf("status" to "error", "message" to "Failed to copy to ${target.absolutePath}")
-            }
+            if (copied) mapOf("status" to "ok", "from" to src.absolutePath, "to" to target.absolutePath)
+            else mapOf("status" to "error", "message" to "Failed to copy to ${target.absolutePath}")
         } catch (t: Throwable) {
             onToolLog("copy($sourcePath) -> ERR: ${t.message}")
             mapOf("status" to "error", "message" to (t.message ?: "copy failed"))
         }
     }
 
-    @Tool(description = "Read a UTF-8 text file (Markdown, txt, json, code, etc.) from Android internal storage.")
-    fun readTextFile(
-        @ToolParam(description = "Relative path from /storage/emulated/0 (e.g. 'Documents/todo.md') or absolute path.") path: String,
-        @ToolParam(description = "Maximum characters to return (default 8000, max 20000).") maxChars: Int
-    ): Map<String, Any> {
+    fun readTextFile(path: String, maxChars: Int): Map<String, Any> {
         if (!hasStorageAccess()) {
             onToolLog("readTextFile($path) -> PERMISSION_REQUIRED")
             return permissionDeniedResult()
@@ -318,12 +509,7 @@ class MonolithToolSet(
         }
     }
 
-    @Tool(description = "Create, overwrite, or append to a UTF-8 text file in Android internal storage (/storage/emulated/0). Parent folders are created automatically.")
-    fun writeTextFile(
-        @ToolParam(description = "Relative path from /storage/emulated/0 (e.g. 'Documents/notes/idea.md') or absolute path.") path: String,
-        @ToolParam(description = "Text content to write.") content: String,
-        @ToolParam(description = "If true, append to the end of the file; if false, overwrite.") append: Boolean
-    ): Map<String, Any> {
+    fun writeTextFile(path: String, content: String, append: Boolean): Map<String, Any> {
         if (!hasStorageAccess()) {
             onToolLog("writeTextFile($path) -> PERMISSION_REQUIRED")
             return permissionDeniedResult()
@@ -331,29 +517,16 @@ class MonolithToolSet(
         return try {
             val file = resolveStoragePath(path)
             file.parentFile?.let { if (!it.exists()) it.mkdirs() }
-            if (append) {
-                file.appendText(content, Charsets.UTF_8)
-            } else {
-                file.writeText(content, Charsets.UTF_8)
-            }
+            if (append) file.appendText(content, Charsets.UTF_8) else file.writeText(content, Charsets.UTF_8)
             onToolLog("writeTextFile($path) -> OK (${file.length()} bytes)")
-            mapOf(
-                "status" to "ok",
-                "path" to file.absolutePath,
-                "bytes" to file.length(),
-                "mode" to if (append) "append" else "overwrite"
-            )
+            mapOf("status" to "ok", "path" to file.absolutePath, "bytes" to file.length(), "mode" to if (append) "append" else "overwrite")
         } catch (t: Throwable) {
             onToolLog("writeTextFile($path) -> ERR: ${t.message}")
             mapOf("status" to "error", "message" to (t.message ?: "write failed"))
         }
     }
 
-    @Tool(description = "Search for files or folders by name substring in Android internal storage.")
-    fun searchFiles(
-        @ToolParam(description = "Starting directory relative to /storage/emulated/0 (e.g. '' or 'Documents').") directory: String,
-        @ToolParam(description = "Case-insensitive filename substring to search for.") query: String
-    ): Map<String, Any> {
+    fun searchFiles(directory: String, query: String): Map<String, Any> {
         if (!hasStorageAccess()) {
             onToolLog("searchFiles($directory, $query) -> PERMISSION_REQUIRED")
             return permissionDeniedResult()
@@ -379,9 +552,7 @@ class MonolithToolSet(
                         matches.add(child.absolutePath.removePrefix(storageRoot.absolutePath).removePrefix("/"))
                         if (matches.size >= 40) break
                     }
-                    if (child.isDirectory && depth < 5) {
-                        queue.add(child to depth + 1)
-                    }
+                    if (child.isDirectory && depth < 5) queue.add(child to depth + 1)
                 }
             }
             onToolLog("searchFiles($directory, $query) -> OK (${matches.size} hits)")
@@ -392,10 +563,7 @@ class MonolithToolSet(
         }
     }
 
-    @Tool(description = "Delete a single file or empty directory in Android internal storage.")
-    fun deleteFile(
-        @ToolParam(description = "Relative path from /storage/emulated/0 or absolute path.") path: String
-    ): Map<String, Any> {
+    fun deleteFile(path: String): Map<String, Any> {
         if (!hasStorageAccess()) {
             onToolLog("deleteFile($path) -> PERMISSION_REQUIRED")
             return permissionDeniedResult()
@@ -418,10 +586,7 @@ class MonolithToolSet(
         }
     }
 
-    @Tool(description = "Copy text to the Android system clipboard.")
-    fun copyToClipboard(
-        @ToolParam(description = "Text to copy into the clipboard.") text: String
-    ): Map<String, Any> {
+    fun copyToClipboard(text: String): Map<String, Any> {
         val latch = CountDownLatch(1)
         val err = AtomicReference<String?>(null)
         mainHandler.post {
@@ -437,14 +602,10 @@ class MonolithToolSet(
         latch.await(2, TimeUnit.SECONDS)
         val ok = err.get() == null
         onToolLog("copyToClipboard(${text.take(24)}) -> ${if (ok) "OK" else "ERR"}")
-        return if (ok) {
-            mapOf("status" to "ok", "length" to text.length)
-        } else {
-            mapOf("status" to "error", "message" to (err.get() ?: "unknown"))
-        }
+        return if (ok) mapOf("status" to "ok", "length" to text.length)
+        else mapOf("status" to "error", "message" to (err.get() ?: "unknown"))
     }
 
-    @Tool(description = "Read the current plain text from the Android system clipboard.")
     fun readClipboard(): Map<String, Any> {
         val latch = CountDownLatch(1)
         val result = AtomicReference("")
@@ -456,7 +617,6 @@ class MonolithToolSet(
                     result.set(clip.getItemAt(0).coerceToText(appContext)?.toString().orEmpty())
                 }
             } catch (_: Throwable) {
-                // Ignore background clipboard restriction errors
             } finally {
                 latch.countDown()
             }
@@ -466,10 +626,7 @@ class MonolithToolSet(
         return mapOf("status" to "ok", "text" to result.get())
     }
 
-    @Tool(description = "Open an https URL in the default Android browser.")
-    fun openUrl(
-        @ToolParam(description = "Full https:// URL to open.") url: String
-    ): Map<String, Any> {
+    fun openUrl(url: String): Map<String, Any> {
         if (!url.startsWith("https://") && !url.startsWith("http://")) {
             return mapOf("status" to "error", "message" to "URL must start with http:// or https://")
         }
@@ -486,11 +643,7 @@ class MonolithToolSet(
         }
     }
 
-    @Tool(description = "Run a command inside Termux via RUN_COMMAND intent (requires Termux allow-external-apps=true). Do NOT use Termux for normal file/folder operations; use native storage tools instead.")
-    fun runTermuxCommand(
-        @ToolParam(description = "Absolute executable path inside Termux, e.g. /data/data/com.termux/files/usr/bin/bash") commandPath: String,
-        @ToolParam(description = "Comma-separated command arguments, e.g. -c,date") argumentsCsv: String
-    ): Map<String, Any> {
+    fun runTermuxCommand(commandPath: String, argumentsCsv: String): Map<String, Any> {
         return try {
             val args = if (argumentsCsv.isBlank()) emptyArray() else argumentsCsv.split(",").map { it.trim() }.toTypedArray()
             val intent = Intent("com.termux.RUN_COMMAND").apply {
