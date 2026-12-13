@@ -78,6 +78,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -114,20 +115,10 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private val ObsidianBg = Color(0xFF0B0E14)
-private val SurfacePanel = Color(0xFF141A24)
-private val BorderHair = Color(0xFF283244)
-private val TextPrimary = Color(0xFFF1F5F9)
-private val TextSecondary = Color(0xFF94A3B8)
-private val AccentSky = Color(0xFF38BDF8)
-private val AccentTeal = Color(0xFF2DD4BF)
-private val AccentWarn = Color(0xFFFBBF24)
-private val AccentDanger = Color(0xFFF87171)
-
 private fun copyTextToClipboard(context: Context, label: String, text: String) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     cm.setPrimaryClip(ClipData.newPlainText(label, text))
-    Toast.makeText(context, "コピーしました", Toast.LENGTH_SHORT).show()
+    Toast.makeText(context, "コピー", Toast.LENGTH_SHORT).show()
 }
 
 private fun shareText(context: Context, subject: String, text: String) {
@@ -136,7 +127,7 @@ private fun shareText(context: Context, subject: String, text: String) {
         putExtra(Intent.EXTRA_SUBJECT, subject)
         putExtra(Intent.EXTRA_TEXT, text)
     }
-    context.startActivity(Intent.createChooser(intent, "チャット履歴を出力・共有"))
+    context.startActivity(Intent.createChooser(intent, "共有"))
 }
 
 private fun formatBytes(bytes: Long): String {
@@ -172,6 +163,30 @@ fun MonolithScreen(
     onRequestAllFilesAccess: () -> Unit
 ) {
     val state by viewModel.uiState.collectAsState()
+    val palette = paletteFor(state.themeMode)
+
+    CompositionLocalProvider(LocalMonolithColors provides palette) {
+        MonolithScreenContent(
+            state = state,
+            viewModel = viewModel,
+            hasAudioPermission = hasAudioPermission,
+            hasAllFilesAccess = hasAllFilesAccess,
+            onRequestAudioPermission = onRequestAudioPermission,
+            onRequestAllFilesAccess = onRequestAllFilesAccess
+        )
+    }
+}
+
+@Composable
+private fun MonolithScreenContent(
+    state: MonolithUiState,
+    viewModel: MonolithViewModel,
+    hasAudioPermission: Boolean,
+    hasAllFilesAccess: Boolean,
+    onRequestAudioPermission: () -> Unit,
+    onRequestAllFilesAccess: () -> Unit
+) {
+    val colors = LocalMonolithColors.current
     val context = LocalContext.current
     var draftText by remember { mutableStateOf("") }
     var editingMessage by remember { mutableStateOf<ChatMessage?>(null) }
@@ -201,12 +216,14 @@ fun MonolithScreen(
             state = state,
             hasAllFilesAccess = hasAllFilesAccess,
             onBack = { viewModel.setShowSettingsScreen(false) },
+            onSelectThemeMode = { viewModel.setThemeMode(it) },
             onSelectContextTokens = { viewModel.setMaxContextTokens(it) },
             onSelectTtsEngineMode = { viewModel.setTtsEngineMode(it) },
             onSelectSpeakerId = { viewModel.setTtsSpeakerId(it) },
             onChangeSpeechRate = { viewModel.setTtsSpeechRate(it) },
             onTestSpeakTts = { viewModel.testSpeakTts() },
             onSaveSystemPrompt = { viewModel.saveSystemPrompt(it) },
+            onSaveMemoryFolderPath = { viewModel.saveMemoryFolderPath(it) },
             onResetSystemPrompt = { viewModel.resetSystemPromptToDefault() },
             onToggleTool = { id, on -> viewModel.toggleTool(id, on) },
             onSetAllTools = { viewModel.setAllToolsEnabled(it) },
@@ -248,7 +265,7 @@ fun MonolithScreen(
             )
         }
     ) {
-        Surface(modifier = Modifier.fillMaxSize(), color = ObsidianBg) {
+        Surface(modifier = Modifier.fillMaxSize(), color = colors.bg) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
@@ -256,21 +273,21 @@ fun MonolithScreen(
                     .navigationBarsPadding()
                     .imePadding()
             ) {
-                // Header (clean: Menu, Title, Share, New Chat, Quick Settings — no gear icon)
+                // Header
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(SurfacePanel)
+                        .background(colors.surface)
                         .padding(horizontal = 6.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     IconButton(onClick = { scope.launch { drawerState.open() } }) {
-                        Icon(Icons.Default.Menu, contentDescription = "セッション履歴", tint = TextPrimary)
+                        Icon(Icons.Default.Menu, contentDescription = "履歴", tint = colors.textPrimary)
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = "MONOLITH AGENT",
-                            color = TextPrimary,
+                            color = colors.textPrimary,
                             fontSize = 15.sp,
                             fontWeight = FontWeight.Bold,
                             letterSpacing = 1.1.sp,
@@ -280,7 +297,7 @@ fun MonolithScreen(
                         if (state.statusBanner.isNotBlank()) {
                             Text(
                                 text = state.statusBanner,
-                                color = if (state.llmReady) AccentTeal else AccentWarn,
+                                color = if (state.llmReady) colors.accentSecondary else colors.accentWarn,
                                 fontSize = 11.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
@@ -291,25 +308,25 @@ fun MonolithScreen(
                         enabled = state.messages.isNotEmpty(),
                         onClick = {
                             val (md, savedPath) = viewModel.exportActiveSessionToFile()
-                            Toast.makeText(context, "保存しました: $savedPath", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, savedPath, Toast.LENGTH_SHORT).show()
                             shareText(context, "MonolithAgent Log: ${state.activeSessionTitle}", md)
                         }
                     ) {
                         Icon(
                             Icons.Default.Share,
-                            contentDescription = "履歴を出力・共有",
-                            tint = if (state.messages.isNotEmpty()) TextSecondary else BorderHair
+                            contentDescription = "共有",
+                            tint = if (state.messages.isNotEmpty()) colors.textSecondary else colors.border
                         )
                     }
                     IconButton(onClick = { viewModel.createNewSession() }) {
-                        Icon(Icons.Default.Add, contentDescription = "新規チャット", tint = TextSecondary)
+                        Icon(Icons.Default.Add, contentDescription = "新規", tint = colors.textSecondary)
                     }
                     IconButton(onClick = { viewModel.setShowSetupDialog(true) }) {
-                        Icon(Icons.Default.Tune, contentDescription = "クイック設定", tint = TextSecondary)
+                        Icon(Icons.Default.Tune, contentDescription = "クイック", tint = colors.textSecondary)
                     }
                 }
 
-                HorizontalDivider(color = BorderHair, thickness = 1.dp)
+                HorizontalDivider(color = colors.border, thickness = 1.dp)
 
                 // Status Chips Row
                 Row(
@@ -356,21 +373,21 @@ fun MonolithScreen(
                         onClick = if (!hasAllFilesAccess) onRequestAllFilesAccess else null
                     )
                     if (state.isInitializing) {
-                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = AccentSky)
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = colors.accentPrimary)
                     }
                 }
 
                 if (state.recentToolLog != null) {
                     Text(
-                        text = state.recentToolLog!!,
-                        color = AccentSky,
+                        text = state.recentToolLog,
+                        color = colors.accentPrimary,
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(Color(0xFF101928))
+                            .background(colors.card)
                             .padding(horizontal = 16.dp, vertical = 4.dp)
                     )
                 }
@@ -419,23 +436,24 @@ fun MonolithScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(Color(0xFF0F242A))
+                            .background(colors.voiceBarBg)
                             .padding(horizontal = 16.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(Icons.Default.GraphicEq, contentDescription = null, tint = AccentTeal, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Default.GraphicEq, contentDescription = null, tint = colors.accentSecondary, modifier = Modifier.size(18.dp))
                         Text(
                             text = when (state.voiceState) {
-                                VoiceState.LISTENING -> "音声待機中 — 話しかけてください"
-                                VoiceState.TRANSCRIBING -> "音声認識中 (SenseVoice)..."
-                                VoiceState.THINKING -> "応答生成中..."
-                                VoiceState.SPEAKING -> "読み上げ中 (${state.ttsEngineMode.label}) — 話しかけると割り込み停止"
-                                VoiceState.IDLE -> "待機中"
+                                VoiceState.LISTENING -> "LISTENING"
+                                VoiceState.TRANSCRIBING -> "STT..."
+                                VoiceState.THINKING -> "THINKING..."
+                                VoiceState.SPEAKING -> "SPEAKING (${state.ttsEngineMode.label})"
+                                VoiceState.IDLE -> "IDLE"
                             },
-                            color = AccentTeal,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium
+                            color = colors.accentSecondary,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold
                         )
                     }
                 }
@@ -448,13 +466,13 @@ fun MonolithScreen(
                     )
                 }
 
-                HorizontalDivider(color = BorderHair, thickness = 1.dp)
+                HorizontalDivider(color = colors.border, thickness = 1.dp)
 
                 // Bottom Input Bar
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(SurfacePanel)
+                        .background(colors.surface)
                         .padding(horizontal = 10.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -463,7 +481,7 @@ fun MonolithScreen(
                         modifier = Modifier
                             .size(42.dp)
                             .clip(CircleShape)
-                            .background(if (state.isVoiceModeActive) AccentTeal else Color(0xFF1E293B))
+                            .background(if (state.isVoiceModeActive) colors.accentSecondary else colors.buttonSurface)
                             .clickable {
                                 if (!hasAudioPermission) {
                                     onRequestAudioPermission()
@@ -475,8 +493,8 @@ fun MonolithScreen(
                     ) {
                         Icon(
                             imageVector = if (state.isVoiceModeActive) Icons.Default.Mic else Icons.Default.MicOff,
-                            contentDescription = "音声モード切替",
-                            tint = if (state.isVoiceModeActive) ObsidianBg else TextPrimary,
+                            contentDescription = "音声",
+                            tint = if (state.isVoiceModeActive) colors.bg else colors.textPrimary,
                             modifier = Modifier.size(20.dp)
                         )
                     }
@@ -488,11 +506,11 @@ fun MonolithScreen(
                                 .size(42.dp)
                                 .clip(CircleShape)
                                 .background(
-                                    if (state.pendingAttachment != null) Color(0xFF1A2940) else Color(0xFF1E293B)
+                                    if (state.pendingAttachment != null) colors.chipSelectedBg else colors.buttonSurface
                                 )
                                 .border(
                                     1.dp,
-                                    if (state.pendingAttachment != null) AccentSky.copy(alpha = 0.6f) else Color.Transparent,
+                                    if (state.pendingAttachment != null) colors.accentPrimary.copy(alpha = 0.6f) else Color.Transparent,
                                     CircleShape
                                 )
                                 .clickable { showAttachMenu = true },
@@ -500,8 +518,8 @@ fun MonolithScreen(
                         ) {
                             Icon(
                                 imageVector = Icons.Default.AttachFile,
-                                contentDescription = "画像・ファイルを添付",
-                                tint = if (state.pendingAttachment != null) AccentSky else TextPrimary,
+                                contentDescription = "添付",
+                                tint = if (state.pendingAttachment != null) colors.accentPrimary else colors.textPrimary,
                                 modifier = Modifier.size(20.dp)
                             )
                         }
@@ -509,12 +527,12 @@ fun MonolithScreen(
                         DropdownMenu(
                             expanded = showAttachMenu,
                             onDismissRequest = { showAttachMenu = false },
-                            modifier = Modifier.background(SurfacePanel)
+                            modifier = Modifier.background(colors.surface)
                         ) {
                             DropdownMenuItem(
-                                text = { Text("画像を選択", color = TextPrimary, fontSize = 13.sp) },
+                                text = { Text("画像", color = colors.textPrimary, fontSize = 13.sp) },
                                 leadingIcon = {
-                                    Icon(Icons.Default.Image, contentDescription = null, tint = AccentSky, modifier = Modifier.size(18.dp))
+                                    Icon(Icons.Default.Image, contentDescription = null, tint = colors.accentPrimary, modifier = Modifier.size(18.dp))
                                 },
                                 onClick = {
                                     showAttachMenu = false
@@ -522,9 +540,9 @@ fun MonolithScreen(
                                 }
                             )
                             DropdownMenuItem(
-                                text = { Text("ファイルを選択（Drive対応）", color = TextPrimary, fontSize = 13.sp) },
+                                text = { Text("ファイル", color = colors.textPrimary, fontSize = 13.sp) },
                                 leadingIcon = {
-                                    Icon(Icons.Default.Description, contentDescription = null, tint = AccentTeal, modifier = Modifier.size(18.dp))
+                                    Icon(Icons.Default.Description, contentDescription = null, tint = colors.accentSecondary, modifier = Modifier.size(18.dp))
                                 },
                                 onClick = {
                                     showAttachMenu = false
@@ -538,15 +556,15 @@ fun MonolithScreen(
                         value = draftText,
                         onValueChange = { draftText = it },
                         modifier = Modifier.weight(1f),
-                        placeholder = { Text("メッセージを入力...", color = TextSecondary, fontSize = 14.sp) },
+                        placeholder = { Text("入力...", color = colors.textSecondary, fontSize = 14.sp) },
                         singleLine = false,
                         maxLines = 4,
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = TextPrimary,
-                            unfocusedTextColor = TextPrimary,
-                            focusedBorderColor = AccentSky,
-                            unfocusedBorderColor = BorderHair,
-                            cursorColor = AccentSky
+                            focusedTextColor = colors.textPrimary,
+                            unfocusedTextColor = colors.textPrimary,
+                            focusedBorderColor = colors.accentPrimary,
+                            unfocusedBorderColor = colors.border,
+                            cursorColor = colors.accentPrimary
                         ),
                         shape = RoundedCornerShape(12.dp)
                     )
@@ -554,7 +572,7 @@ fun MonolithScreen(
                     val canSend = state.llmReady && (draftText.isNotBlank() || state.pendingAttachment != null)
                     if (state.isGenerating) {
                         IconButton(onClick = { viewModel.stopGeneration() }) {
-                            Icon(Icons.Default.Stop, contentDescription = "停止", tint = AccentDanger)
+                            Icon(Icons.Default.Stop, contentDescription = "停止", tint = colors.accentDanger)
                         }
                     } else {
                         IconButton(
@@ -568,7 +586,7 @@ fun MonolithScreen(
                             Icon(
                                 Icons.AutoMirrored.Filled.Send,
                                 contentDescription = "送信",
-                                tint = if (canSend) AccentSky else TextSecondary
+                                tint = if (canSend) colors.accentPrimary else colors.textSecondary
                             )
                         }
                     }
@@ -577,7 +595,7 @@ fun MonolithScreen(
         }
     }
 
-    // Quick Settings Popup (NO model directory path!)
+    // Quick Settings Popup
     if (state.showSetupDialog) {
         QuickSetupDialog(
             maxContextTokens = state.maxContextTokens,
@@ -613,13 +631,14 @@ private fun AttachmentPreviewBar(
     attachment: PendingAttachment,
     onRemove: () -> Unit
 ) {
+    val colors = LocalMonolithColors.current
     val thumb = remember(attachment.localPath, attachment.isImage) {
         if (attachment.isImage) loadThumbnailBitmap(attachment.localPath, maxPx = 256) else null
     }
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .background(Color(0xFF101928))
+            .background(colors.card)
             .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -632,43 +651,43 @@ private fun AttachmentPreviewBar(
                 modifier = Modifier
                     .size(44.dp)
                     .clip(RoundedCornerShape(8.dp))
-                    .border(1.dp, AccentSky.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+                    .border(1.dp, colors.accentPrimary.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
             )
         } else {
             Box(
                 modifier = Modifier
                     .size(44.dp)
                     .clip(RoundedCornerShape(8.dp))
-                    .background(Color(0xFF1A2940))
-                    .border(1.dp, AccentTeal.copy(alpha = 0.5f), RoundedCornerShape(8.dp)),
+                    .background(colors.chipSelectedBg)
+                    .border(1.dp, colors.accentSecondary.copy(alpha = 0.5f), RoundedCornerShape(8.dp)),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(Icons.Default.Description, contentDescription = null, tint = AccentTeal, modifier = Modifier.size(22.dp))
+                Icon(Icons.Default.Description, contentDescription = null, tint = colors.accentSecondary, modifier = Modifier.size(22.dp))
             }
         }
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = attachment.displayName,
-                color = TextPrimary,
+                color = colors.textPrimary,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
             val meta = buildString {
-                append(if (attachment.isImage) "画像" else if (attachment.textPreview != null) "テキスト読込済" else "ファイル")
+                append(if (attachment.isImage) "画像" else "ファイル")
                 val sizeStr = formatBytes(attachment.sizeBytes)
                 if (sizeStr.isNotEmpty()) append(" · $sizeStr")
             }
             Text(
                 text = meta,
-                color = AccentSky,
+                color = colors.accentPrimary,
                 fontSize = 10.sp,
                 fontFamily = FontFamily.Monospace
             )
         }
         IconButton(onClick = onRemove, modifier = Modifier.size(28.dp)) {
-            Icon(Icons.Default.Close, contentDescription = "添付を解除", tint = TextSecondary, modifier = Modifier.size(18.dp))
+            Icon(Icons.Default.Close, contentDescription = "解除", tint = colors.textSecondary, modifier = Modifier.size(18.dp))
         }
     }
 }
@@ -682,11 +701,12 @@ private fun SessionDrawerContent(
     onDeleteSession: (String) -> Unit,
     onOpenSettings: () -> Unit
 ) {
+    val colors = LocalMonolithColors.current
     val dateFmt = remember { SimpleDateFormat("MM/dd HH:mm", Locale.JAPAN) }
 
     ModalDrawerSheet(
-        drawerContainerColor = SurfacePanel,
-        drawerContentColor = TextPrimary,
+        drawerContainerColor = colors.surface,
+        drawerContentColor = colors.textPrimary,
         modifier = Modifier.width(300.dp)
     ) {
         Column(
@@ -698,7 +718,7 @@ private fun SessionDrawerContent(
         ) {
             Text(
                 text = "SESSIONS",
-                color = TextSecondary,
+                color = colors.textSecondary,
                 fontSize = 11.sp,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
@@ -708,15 +728,15 @@ private fun SessionDrawerContent(
             Button(
                 onClick = onNewSession,
                 modifier = Modifier.fillMaxWidth(),
-                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1A2940), contentColor = AccentSky),
+                colors = ButtonDefaults.buttonColors(containerColor = colors.chipSelectedBg, contentColor = colors.accentPrimary),
                 shape = RoundedCornerShape(10.dp)
             ) {
                 Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("新しいチャット", fontWeight = FontWeight.SemiBold)
+                Text("新規", fontWeight = FontWeight.SemiBold)
             }
             Spacer(Modifier.height(12.dp))
-            HorizontalDivider(color = BorderHair, thickness = 1.dp)
+            HorizontalDivider(color = colors.border, thickness = 1.dp)
             Spacer(Modifier.height(8.dp))
 
             LazyColumn(
@@ -729,10 +749,10 @@ private fun SessionDrawerContent(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(8.dp))
-                            .background(if (isActive) Color(0xFF1D2D44) else Color.Transparent)
+                            .background(if (isActive) colors.chipSelectedBg else Color.Transparent)
                             .border(
                                 1.dp,
-                                if (isActive) AccentSky.copy(alpha = 0.45f) else Color.Transparent,
+                                if (isActive) colors.accentPrimary.copy(alpha = 0.45f) else Color.Transparent,
                                 RoundedCornerShape(8.dp)
                             )
                             .clickable { onSelectSession(session.id) }
@@ -742,15 +762,15 @@ private fun SessionDrawerContent(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = session.title,
-                                color = if (isActive) TextPrimary else TextSecondary,
+                                color = if (isActive) colors.textPrimary else colors.textSecondary,
                                 fontSize = 13.sp,
                                 fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = "${dateFmt.format(Date(session.updatedAtMs))} · ${session.messages.size}件",
-                                color = TextSecondary.copy(alpha = 0.75f),
+                                text = "${dateFmt.format(Date(session.updatedAtMs))} · ${session.messages.size}",
+                                color = colors.textSecondary.copy(alpha = 0.75f),
                                 fontSize = 10.sp,
                                 fontFamily = FontFamily.Monospace
                             )
@@ -759,7 +779,7 @@ private fun SessionDrawerContent(
                             Icon(
                                 Icons.Default.DeleteOutline,
                                 contentDescription = "削除",
-                                tint = TextSecondary.copy(alpha = 0.7f),
+                                tint = colors.textSecondary.copy(alpha = 0.7f),
                                 modifier = Modifier.size(16.dp)
                             )
                         }
@@ -768,16 +788,16 @@ private fun SessionDrawerContent(
             }
 
             Spacer(Modifier.height(8.dp))
-            HorizontalDivider(color = BorderHair, thickness = 1.dp)
+            HorizontalDivider(color = colors.border, thickness = 1.dp)
             Spacer(Modifier.height(8.dp))
             OutlinedButton(
                 onClick = onOpenSettings,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(10.dp)
             ) {
-                Icon(Icons.Default.Settings, contentDescription = null, modifier = Modifier.size(17.dp), tint = AccentSky)
+                Icon(Icons.Default.Settings, contentDescription = null, modifier = Modifier.size(17.dp), tint = colors.accentPrimary)
                 Spacer(Modifier.width(6.dp))
-                Text("設定（プロンプト・ツール・定期実行）", color = AccentSky, fontSize = 12.sp)
+                Text("設定", color = colors.accentPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
             }
         }
     }
@@ -785,16 +805,17 @@ private fun SessionDrawerContent(
 
 @Composable
 private fun StatusBadge(label: String, ok: Boolean, onClick: (() -> Unit)? = null) {
-    val borderColor = if (ok) AccentTeal.copy(alpha = 0.5f) else BorderHair
+    val colors = LocalMonolithColors.current
+    val borderColor = if (ok) colors.accentSecondary.copy(alpha = 0.5f) else colors.border
     Text(
         text = label,
-        color = if (ok) AccentTeal else if (onClick != null) AccentWarn else TextSecondary,
+        color = if (ok) colors.accentSecondary else if (onClick != null) colors.accentWarn else colors.textSecondary,
         fontSize = 10.sp,
         fontFamily = FontFamily.Monospace,
         fontWeight = FontWeight.SemiBold,
         modifier = Modifier
             .clip(RoundedCornerShape(4.dp))
-            .border(1.dp, if (onClick != null && !ok) AccentWarn.copy(alpha = 0.6f) else borderColor, RoundedCornerShape(4.dp))
+            .border(1.dp, if (onClick != null && !ok) colors.accentWarn.copy(alpha = 0.6f) else borderColor, RoundedCornerShape(4.dp))
             .then(if (onClick != null) Modifier.clickable { onClick() } else Modifier)
             .padding(horizontal = 6.dp, vertical = 2.dp)
     )
@@ -807,6 +828,7 @@ private fun ChatBubble(
     onEditUserMessage: (ChatMessage) -> Unit,
     onRerunUserMessage: (ChatMessage) -> Unit
 ) {
+    val colors = LocalMonolithColors.current
     val isUser = message.role == MessageRole.USER
     var showThought by remember { mutableStateOf(false) }
     var copiedRecently by remember { mutableStateOf(false) }
@@ -830,8 +852,8 @@ private fun ChatBubble(
                 modifier = Modifier
                     .fillMaxWidth(0.92f)
                     .clip(RoundedCornerShape(12.dp))
-                    .background(if (isUser) Color(0xFF1A2940) else SurfacePanel)
-                    .border(1.dp, if (isUser) AccentSky.copy(alpha = 0.35f) else BorderHair, RoundedCornerShape(12.dp))
+                    .background(if (isUser) colors.userBubble else colors.surface)
+                    .border(1.dp, if (isUser) colors.accentPrimary.copy(alpha = 0.35f) else colors.border, RoundedCornerShape(12.dp))
                     .then(if (isUser) Modifier.clickable { showUserMenu = true } else Modifier)
                     .padding(12.dp)
             ) {
@@ -842,7 +864,7 @@ private fun ChatBubble(
                 ) {
                     Text(
                         text = if (isUser) "YOU" else "MONOLITH",
-                        color = if (isUser) AccentSky else AccentTeal,
+                        color = if (isUser) colors.accentPrimary else colors.accentSecondary,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace
@@ -850,7 +872,7 @@ private fun ChatBubble(
                     if (message.mode == InteractionMode.VOICE) {
                         Text(
                             text = "VOICE",
-                            color = AccentTeal,
+                            color = colors.accentSecondary,
                             fontSize = 9.sp,
                             fontFamily = FontFamily.Monospace
                         )
@@ -859,8 +881,8 @@ private fun ChatBubble(
                     if (message.text.isNotBlank() && !isUser) {
                         Icon(
                             imageVector = if (copiedRecently) Icons.Default.Check else Icons.Default.ContentCopy,
-                            contentDescription = "メッセージをコピー",
-                            tint = if (copiedRecently) AccentTeal else TextSecondary.copy(alpha = 0.7f),
+                            contentDescription = "コピー",
+                            tint = if (copiedRecently) colors.accentSecondary else colors.textSecondary.copy(alpha = 0.7f),
                             modifier = Modifier
                                 .size(15.dp)
                                 .clickable {
@@ -887,14 +909,14 @@ private fun ChatBubble(
                                 .fillMaxWidth()
                                 .heightIn(max = 220.dp)
                                 .clip(RoundedCornerShape(8.dp))
-                                .border(1.dp, BorderHair, RoundedCornerShape(8.dp))
+                                .border(1.dp, colors.border, RoundedCornerShape(8.dp))
                         )
                         Spacer(Modifier.height(4.dp))
                     }
                     Row(
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
-                            .background(Color(0xFF0E1726))
+                            .background(colors.bg)
                             .padding(horizontal = 8.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(5.dp)
@@ -902,12 +924,12 @@ private fun ChatBubble(
                         Icon(
                             imageVector = if (message.isImageAttachment) Icons.Default.Image else Icons.Default.Description,
                             contentDescription = null,
-                            tint = if (message.isImageAttachment) AccentSky else AccentTeal,
+                            tint = if (message.isImageAttachment) colors.accentPrimary else colors.accentSecondary,
                             modifier = Modifier.size(13.dp)
                         )
                         Text(
                             text = message.attachmentName,
-                            color = TextSecondary,
+                            color = colors.textSecondary,
                             fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace,
                             maxLines = 1,
@@ -922,14 +944,14 @@ private fun ChatBubble(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(6.dp))
-                            .background(Color(0xFF0E1726))
+                            .background(colors.bg)
                             .padding(horizontal = 8.dp, vertical = 5.dp),
                         verticalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
                         for (log in message.toolLogs) {
                             Text(
                                 text = log,
-                                color = AccentSky.copy(alpha = 0.9f),
+                                color = colors.accentPrimary.copy(alpha = 0.9f),
                                 fontSize = 10.sp,
                                 fontFamily = FontFamily.Monospace,
                                 maxLines = 2,
@@ -946,8 +968,8 @@ private fun ChatBubble(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = if (showThought) "▼ Thinking" else "▶ Thinking (${message.thought.length} chars)",
-                            color = AccentWarn,
+                            text = if (showThought) "▼ Thinking" else "▶ Thinking (${message.thought.length})",
+                            color = colors.accentWarn,
                             fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace,
                             modifier = Modifier.clickable { showThought = !showThought }
@@ -955,7 +977,7 @@ private fun ChatBubble(
                         if (showThought) {
                             Text(
                                 text = "[コピー]",
-                                color = TextSecondary,
+                                color = colors.textSecondary,
                                 fontSize = 10.sp,
                                 fontFamily = FontFamily.Monospace,
                                 modifier = Modifier.clickable { onCopy("MonolithThinking", message.thought) }
@@ -966,7 +988,7 @@ private fun ChatBubble(
                         Spacer(Modifier.height(4.dp))
                         Text(
                             text = message.thought,
-                            color = TextSecondary,
+                            color = colors.textSecondary,
                             fontSize = 12.sp,
                             lineHeight = 17.sp
                         )
@@ -976,7 +998,7 @@ private fun ChatBubble(
                 Spacer(Modifier.height(4.dp))
                 Text(
                     text = message.text.ifBlank { if (message.isStreaming) "..." else "" },
-                    color = TextPrimary,
+                    color = colors.textPrimary,
                     fontSize = 14.sp,
                     lineHeight = 21.sp
                 )
@@ -986,27 +1008,27 @@ private fun ChatBubble(
                 DropdownMenu(
                     expanded = showUserMenu,
                     onDismissRequest = { showUserMenu = false },
-                    modifier = Modifier.background(SurfacePanel)
+                    modifier = Modifier.background(colors.surface)
                 ) {
                     DropdownMenuItem(
-                        text = { Text("編集", color = TextPrimary, fontSize = 13.sp) },
-                        leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null, tint = AccentSky, modifier = Modifier.size(18.dp)) },
+                        text = { Text("編集", color = colors.textPrimary, fontSize = 13.sp) },
+                        leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null, tint = colors.accentPrimary, modifier = Modifier.size(18.dp)) },
                         onClick = {
                             showUserMenu = false
                             onEditUserMessage(message)
                         }
                     )
                     DropdownMenuItem(
-                        text = { Text("再実行", color = TextPrimary, fontSize = 13.sp) },
-                        leadingIcon = { Icon(Icons.Default.Refresh, contentDescription = null, tint = AccentTeal, modifier = Modifier.size(18.dp)) },
+                        text = { Text("再実行", color = colors.textPrimary, fontSize = 13.sp) },
+                        leadingIcon = { Icon(Icons.Default.Refresh, contentDescription = null, tint = colors.accentSecondary, modifier = Modifier.size(18.dp)) },
                         onClick = {
                             showUserMenu = false
                             onRerunUserMessage(message)
                         }
                     )
                     DropdownMenuItem(
-                        text = { Text("コピー", color = TextPrimary, fontSize = 13.sp) },
-                        leadingIcon = { Icon(Icons.Default.ContentCopy, contentDescription = null, tint = TextSecondary, modifier = Modifier.size(18.dp)) },
+                        text = { Text("コピー", color = colors.textPrimary, fontSize = 13.sp) },
+                        leadingIcon = { Icon(Icons.Default.ContentCopy, contentDescription = null, tint = colors.textSecondary, modifier = Modifier.size(18.dp)) },
                         onClick = {
                             showUserMenu = false
                             onCopy("MonolithUserMessage", message.text)
@@ -1024,12 +1046,13 @@ private fun EditUserMessageDialog(
     onConfirm: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val colors = LocalMonolithColors.current
     var text by remember(initialText) { mutableStateOf(initialText) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = SurfacePanel,
-        titleContentColor = TextPrimary,
-        title = { Text("メッセージを編集して再実行", fontWeight = FontWeight.Bold, fontSize = 15.sp) },
+        containerColor = colors.surface,
+        titleContentColor = colors.textPrimary,
+        title = { Text("編集", fontWeight = FontWeight.Bold, fontSize = 15.sp) },
         text = {
             OutlinedTextField(
                 value = text,
@@ -1038,11 +1061,11 @@ private fun EditUserMessageDialog(
                 maxLines = 8,
                 modifier = Modifier.fillMaxWidth(),
                 colors = OutlinedTextFieldDefaults.colors(
-                    focusedTextColor = TextPrimary,
-                    unfocusedTextColor = TextPrimary,
-                    focusedBorderColor = AccentSky,
-                    unfocusedBorderColor = BorderHair,
-                    cursorColor = AccentSky
+                    focusedTextColor = colors.textPrimary,
+                    unfocusedTextColor = colors.textPrimary,
+                    focusedBorderColor = colors.accentPrimary,
+                    unfocusedBorderColor = colors.border,
+                    cursorColor = colors.accentPrimary
                 )
             )
         },
@@ -1051,12 +1074,12 @@ private fun EditUserMessageDialog(
                 enabled = text.isNotBlank(),
                 onClick = { onConfirm(text.trim()) }
             ) {
-                Text("送信", color = AccentSky, fontWeight = FontWeight.Bold)
+                Text("送信", color = colors.accentPrimary, fontWeight = FontWeight.Bold)
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("キャンセル", color = TextSecondary)
+                Text("キャンセル", color = colors.textSecondary)
             }
         }
     )
@@ -1077,21 +1100,22 @@ private fun QuickSetupDialog(
     onOpenFullSettings: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val colors = LocalMonolithColors.current
     val contextChoices = listOf(4096 to "4K", 8192 to "8K", 16384 to "16K")
     val jpSpeakers = listOf(
-        37 to "alpha(女)",
-        38 to "gon(女)",
-        39 to "nezumi(女)",
-        40 to "tebu(女)",
-        41 to "kumo(男)"
+        37 to "alpha",
+        38 to "gon",
+        39 to "nezumi",
+        40 to "tebu",
+        41 to "kumo"
     )
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = SurfacePanel,
-        titleContentColor = TextPrimary,
-        textContentColor = TextSecondary,
-        title = { Text("クイック設定", fontWeight = FontWeight.Bold) },
+        containerColor = colors.surface,
+        titleContentColor = colors.textPrimary,
+        textContentColor = colors.textSecondary,
+        title = { Text("クイック", fontWeight = FontWeight.Bold) },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -1102,12 +1126,12 @@ private fun QuickSetupDialog(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(8.dp))
-                        .background(Color(0xFF101928))
-                        .border(1.dp, BorderHair, RoundedCornerShape(8.dp))
+                        .background(colors.card)
+                        .border(1.dp, colors.border, RoundedCornerShape(8.dp))
                         .padding(10.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text("コンテキスト上限", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Text("コンテキスト", color = colors.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         for ((tokens, label) in contextChoices) {
                             val selected = maxContextTokens == tokens
@@ -1115,8 +1139,8 @@ private fun QuickSetupDialog(
                                 modifier = Modifier
                                     .weight(1f)
                                     .clip(RoundedCornerShape(6.dp))
-                                    .background(if (selected) Color(0xFF1A2940) else ObsidianBg)
-                                    .border(1.dp, if (selected) AccentSky else BorderHair, RoundedCornerShape(6.dp))
+                                    .background(if (selected) colors.chipSelectedBg else colors.bg)
+                                    .border(1.dp, if (selected) colors.accentPrimary else colors.border, RoundedCornerShape(6.dp))
                                     .clickable {
                                         onSelectContextTokens(tokens)
                                         onDismiss()
@@ -1124,7 +1148,7 @@ private fun QuickSetupDialog(
                                     .padding(vertical = 8.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Text(label, color = if (selected) AccentSky else TextSecondary, fontSize = 12.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+                                Text(label, color = if (selected) colors.accentPrimary else colors.textSecondary, fontSize = 12.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
                             }
                         }
                     }
@@ -1135,12 +1159,12 @@ private fun QuickSetupDialog(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(8.dp))
-                        .background(Color(0xFF101928))
-                        .border(1.dp, BorderHair, RoundedCornerShape(8.dp))
+                        .background(colors.card)
+                        .border(1.dp, colors.border, RoundedCornerShape(8.dp))
                         .padding(10.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text("TTS エンジン", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Text("TTS", color = colors.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         for (mode in TtsEngineMode.entries) {
                             val selected = ttsEngineMode == mode
@@ -1148,13 +1172,13 @@ private fun QuickSetupDialog(
                                 modifier = Modifier
                                     .weight(1f)
                                     .clip(RoundedCornerShape(6.dp))
-                                    .background(if (selected) Color(0xFF0F242A) else ObsidianBg)
-                                    .border(1.dp, if (selected) AccentTeal else BorderHair, RoundedCornerShape(6.dp))
+                                    .background(if (selected) colors.voiceBarBg else colors.bg)
+                                    .border(1.dp, if (selected) colors.accentSecondary else colors.border, RoundedCornerShape(6.dp))
                                     .clickable { onSelectTtsEngineMode(mode) }
                                     .padding(vertical = 8.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Text(mode.label, color = if (selected) AccentTeal else TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                Text(mode.label, color = if (selected) colors.accentSecondary else colors.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                             }
                         }
                     }
@@ -1170,18 +1194,18 @@ private fun QuickSetupDialog(
                                 Box(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(6.dp))
-                                        .background(if (selected) Color(0xFF0F242A) else ObsidianBg)
-                                        .border(1.dp, if (selected) AccentTeal else BorderHair, RoundedCornerShape(6.dp))
+                                        .background(if (selected) colors.voiceBarBg else colors.bg)
+                                        .border(1.dp, if (selected) colors.accentSecondary else colors.border, RoundedCornerShape(6.dp))
                                         .clickable { onSelectSpeakerId(sid) }
                                         .padding(horizontal = 8.dp, vertical = 6.dp)
                                 ) {
-                                    Text("$sid:$label", color = if (selected) AccentTeal else TextSecondary, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                                    Text("$sid:$label", color = if (selected) colors.accentSecondary else colors.textSecondary, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
                                 }
                             }
                         }
                     }
                     TextButton(onClick = onTestSpeakTts, contentPadding = PaddingValues(0.dp)) {
-                        Text("TTS テスト再生", color = AccentTeal, fontSize = 11.sp)
+                        Text("テスト", color = colors.accentSecondary, fontSize = 11.sp)
                     }
                 }
 
@@ -1189,22 +1213,22 @@ private fun QuickSetupDialog(
                     Button(
                         onClick = onRequestAllFilesAccess,
                         modifier = Modifier.fillMaxWidth(),
-                        colors = ButtonDefaults.buttonColors(containerColor = AccentWarn, contentColor = ObsidianBg),
+                        colors = ButtonDefaults.buttonColors(containerColor = colors.accentWarn, contentColor = colors.bg),
                         shape = RoundedCornerShape(8.dp)
                     ) {
-                        Text("全ファイルアクセス権限を許可", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Text("ストレージ権限", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     }
                 }
 
                 Button(
                     onClick = onOpenFullSettings,
                     modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1A2940), contentColor = AccentSky),
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.chipSelectedBg, contentColor = colors.accentPrimary),
                     shape = RoundedCornerShape(8.dp)
                 ) {
                     Icon(Icons.Default.Settings, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("詳細設定画面を開く", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Text("設定", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
         },
@@ -1213,12 +1237,12 @@ private fun QuickSetupDialog(
                 onRescan()
                 onDismiss()
             }) {
-                Text("再スキャン", color = AccentSky)
+                Text("再読込", color = colors.accentPrimary)
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("閉じる", color = TextSecondary)
+                Text("閉じる", color = colors.textSecondary)
             }
         }
     )

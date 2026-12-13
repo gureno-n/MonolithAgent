@@ -2,8 +2,14 @@ package com.guenmaru.monolithagent.ui
 
 import android.Manifest
 import android.os.Build
+import android.os.Environment
+import java.io.File
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -22,15 +28,16 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -55,11 +62,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.guenmaru.monolithagent.data.AppThemeMode
 import com.guenmaru.monolithagent.data.ToolCatalog
 import com.guenmaru.monolithagent.data.TtsEngineMode
 import com.guenmaru.monolithagent.schedule.ScheduledTask
@@ -67,27 +78,19 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private val BgDark = Color(0xFF0B0E14)
-private val PanelDark = Color(0xFF141A24)
-private val CardDark = Color(0xFF101928)
-private val HairBorder = Color(0xFF283244)
-private val TxtPrimary = Color(0xFFF1F5F9)
-private val TxtSecondary = Color(0xFF94A3B8)
-private val SkyAccent = Color(0xFF38BDF8)
-private val TealAccent = Color(0xFF2DD4BF)
-private val WarnAccent = Color(0xFFFBBF24)
-
 @Composable
 fun SettingsScreen(
     state: MonolithUiState,
     hasAllFilesAccess: Boolean,
     onBack: () -> Unit,
+    onSelectThemeMode: (AppThemeMode) -> Unit,
     onSelectContextTokens: (Int) -> Unit,
     onSelectTtsEngineMode: (TtsEngineMode) -> Unit,
     onSelectSpeakerId: (Int) -> Unit,
     onChangeSpeechRate: (Float) -> Unit,
     onTestSpeakTts: () -> Unit,
     onSaveSystemPrompt: (String) -> Unit,
+    onSaveMemoryFolderPath: (String) -> Unit,
     onResetSystemPrompt: () -> Unit,
     onToggleTool: (String, Boolean) -> Unit,
     onSetAllTools: (Boolean) -> Unit,
@@ -98,14 +101,19 @@ fun SettingsScreen(
     onRequestAllFilesAccess: () -> Unit,
     onRescanModels: () -> Unit
 ) {
+    val colors = LocalMonolithColors.current
     var promptDraft by remember(state.systemPrompt) { mutableStateOf(state.systemPrompt) }
+    var memoryPathDraft by remember(state.memoryFolderPath) { mutableStateOf(state.memoryFolderPath) }
     var showAddScheduleDialog by remember { mutableStateOf(false) }
+
+    val promptTokens = remember(promptDraft) { ToolCatalog.estimateTextTokens(promptDraft) }
+    val toolsTokens = remember(state.enabledToolIds) { ToolCatalog.estimateToolsTokens(state.enabledToolIds) }
 
     val notifLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { _ -> }
 
-    Surface(modifier = Modifier.fillMaxSize(), color = BgDark) {
+    Surface(modifier = Modifier.fillMaxSize(), color = colors.bg) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -116,66 +124,185 @@ fun SettingsScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(PanelDark)
+                    .background(colors.surface)
                     .padding(horizontal = 6.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 IconButton(onClick = onBack) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "戻る", tint = TxtPrimary)
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "戻る", tint = colors.textPrimary)
                 }
                 Text(
                     text = "設定",
-                    color = TxtPrimary,
+                    color = colors.textPrimary,
                     fontSize = 17.sp,
                     fontWeight = FontWeight.Bold
                 )
             }
-            HorizontalDivider(color = HairBorder, thickness = 1.dp)
+            HorizontalDivider(color = colors.border, thickness = 1.dp)
 
             Column(
                 modifier = Modifier
                     .weight(1f)
                     .verticalScroll(rememberScrollState())
                     .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+                verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                // 1. LLM & Context
-                SettingsSectionCard(title = "LLM・コンテキスト設定") {
+                // 1. Theme Selector
+                SettingsSectionCard(title = "テーマ") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        for (mode in AppThemeMode.entries) {
+                            val selected = state.themeMode == mode
+                            val preview = paletteFor(mode)
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (selected) colors.chipSelectedBg else colors.bg)
+                                    .border(
+                                        width = if (selected) 1.5.dp else 1.dp,
+                                        color = if (selected) colors.accentPrimary else colors.border,
+                                        shape = RoundedCornerShape(8.dp)
+                                    )
+                                    .clickable { onSelectThemeMode(mode) }
+                                    .padding(horizontal = 10.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                // Swatch dots
+                                Box(
+                                    modifier = Modifier
+                                        .size(12.dp)
+                                        .clip(CircleShape)
+                                        .background(preview.bg)
+                                        .border(1.dp, preview.textSecondary, CircleShape)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .size(10.dp)
+                                        .clip(CircleShape)
+                                        .background(preview.accentPrimary)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .size(10.dp)
+                                        .clip(CircleShape)
+                                        .background(preview.accentSecondary)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = mode.label,
+                                    color = if (selected) colors.textPrimary else colors.textSecondary,
+                                    fontSize = 12.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 2. Context & Usage Graph
+                SettingsSectionCard(title = "コンテキスト") {
                     val contextChoices = listOf(4096 to "4K", 8192 to "8K", 16384 to "16K")
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         for ((tokens, label) in contextChoices) {
-                            val selected = state.maxContextTokens == tokens
                             ChoiceChipBox(
                                 label = label,
-                                selected = selected,
-                                accent = SkyAccent,
+                                selected = state.maxContextTokens == tokens,
+                                accent = colors.accentPrimary,
                                 modifier = Modifier.weight(1f),
                                 onClick = { onSelectContextTokens(tokens) }
                             )
                         }
                     }
-                    Text(
-                        text = "現在のバックエンド: ${state.llmBackend} / 変更するとLLMを再初期化します。",
-                        color = TxtSecondary,
-                        fontSize = 11.sp
+
+                    ContextUsageBar(
+                        promptTokens = promptTokens,
+                        toolsTokens = toolsTokens,
+                        maxTokens = state.maxContextTokens
                     )
-                    OutlinedButton(
-                        onClick = onRescanModels,
+
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(8.dp)
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp), tint = SkyAccent)
-                        Spacer(Modifier.width(6.dp))
-                        Text("モデルを再スキャン・再初期化", color = SkyAccent, fontSize = 12.sp)
+                        Text(
+                            text = state.llmBackend,
+                            color = colors.textSecondary,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                        OutlinedButton(
+                            onClick = onRescanModels,
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(15.dp), tint = colors.accentPrimary)
+                            Spacer(Modifier.width(5.dp))
+                            Text("再読込", color = colors.accentPrimary, fontSize = 12.sp)
+                        }
                     }
                 }
 
-                // 2. Voice / TTS Settings
-                SettingsSectionCard(title = "音声・TTS設定") {
-                    Text("TTS エンジン", color = TxtPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                // Memory Folder Path
+                SettingsSectionCard(title = "メモリ") {
+                    val resolvedDir = remember(memoryPathDraft) {
+                        val trimmed = memoryPathDraft.trim()
+                        if (trimmed.startsWith("/")) File(trimmed)
+                        else File(Environment.getExternalStorageDirectory(), trimmed)
+                    }
+                    val exists = resolvedDir.exists() && resolvedDir.isDirectory
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(if (exists) colors.accentSecondary else colors.accentWarn)
+                        )
+                        OutlinedTextField(
+                            value = memoryPathDraft,
+                            onValueChange = { memoryPathDraft = it },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                            textStyle = androidx.compose.ui.text.TextStyle(
+                                color = colors.textPrimary,
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace
+                            ),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = colors.accentPrimary,
+                                unfocusedBorderColor = colors.border,
+                                cursorColor = colors.accentPrimary
+                            ),
+                            shape = RoundedCornerShape(8.dp)
+                        )
+                        Button(
+                            onClick = { onSaveMemoryFolderPath(memoryPathDraft) },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.accentPrimary,
+                                contentColor = colors.bg
+                            ),
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Text("保存", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+
+                // 3. TTS
+                SettingsSectionCard(title = "TTS") {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -184,30 +311,22 @@ fun SettingsScreen(
                             ChoiceChipBox(
                                 label = mode.label,
                                 selected = state.ttsEngineMode == mode,
-                                accent = TealAccent,
+                                accent = colors.accentSecondary,
                                 modifier = Modifier.weight(1f),
                                 onClick = { onSelectTtsEngineMode(mode) }
                             )
                         }
                     }
-                    Text(
-                        text = if (state.ttsEngineMode == TtsEngineMode.ANDROID)
-                            "Android標準TTS (${if (state.androidTtsReady) "準備完了" else "初期化中"}) — 日本語読み上げが安定して動作します。"
-                        else
-                            "Kokoro ONNX (ローカルモデル)。合成できない場合は自動でAndroid標準TTSへフォールバックします。",
-                        color = TxtSecondary,
-                        fontSize = 11.sp
-                    )
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Text("読み上げ速度", color = TxtPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Text("速度", color = colors.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                         Text(
                             text = String.format(Locale.US, "%.2fx", state.ttsSpeechRate),
-                            color = TealAccent,
+                            color = colors.accentSecondary,
                             fontSize = 12.sp,
                             fontFamily = FontFamily.Monospace
                         )
@@ -216,18 +335,20 @@ fun SettingsScreen(
                         value = state.ttsSpeechRate,
                         onValueChange = onChangeSpeechRate,
                         valueRange = 0.7f..1.6f,
-                        colors = SliderDefaults.colors(thumbColor = TealAccent, activeTrackColor = TealAccent)
+                        colors = SliderDefaults.colors(
+                            thumbColor = colors.accentSecondary,
+                            activeTrackColor = colors.accentSecondary
+                        )
                     )
 
                     if (state.ttsEngineMode == TtsEngineMode.KOKORO) {
                         val jpSpeakers = listOf(
-                            37 to "alpha(女)",
-                            38 to "gon(女)",
-                            39 to "nezumi(女)",
-                            40 to "tebu(女)",
-                            41 to "kumo(男)"
+                            37 to "alpha",
+                            38 to "gon",
+                            39 to "nezumi",
+                            40 to "tebu",
+                            41 to "kumo"
                         )
-                        Text("Kokoro 日本語話者 (sid)", color = TxtPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -238,7 +359,7 @@ fun SettingsScreen(
                                 ChoiceChipBox(
                                     label = "$sid:$label",
                                     selected = state.ttsSpeakerId == sid,
-                                    accent = TealAccent,
+                                    accent = colors.accentSecondary,
                                     onClick = { onSelectSpeakerId(sid) }
                                 )
                             }
@@ -248,32 +369,35 @@ fun SettingsScreen(
                     Button(
                         onClick = onTestSpeakTts,
                         modifier = Modifier.fillMaxWidth(),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0F242A), contentColor = TealAccent),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.voiceBarBg,
+                            contentColor = colors.accentSecondary
+                        ),
                         shape = RoundedCornerShape(8.dp)
                     ) {
-                        Icon(Icons.Default.VolumeUp, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("TTS テスト再生", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Text("テスト", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
 
-                // 3. System Prompt Editor
-                SettingsSectionCard(title = "システムプロンプト") {
+                // 4. System Prompt
+                SettingsSectionCard(title = "プロンプト") {
                     OutlinedTextField(
                         value = promptDraft,
                         onValueChange = { promptDraft = it },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(150.dp),
+                            .height(140.dp),
                         textStyle = androidx.compose.ui.text.TextStyle(
-                            color = TxtPrimary,
+                            color = colors.textPrimary,
                             fontSize = 12.sp,
                             lineHeight = 18.sp
                         ),
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = SkyAccent,
-                            unfocusedBorderColor = HairBorder,
-                            cursorColor = SkyAccent
+                            focusedBorderColor = colors.accentPrimary,
+                            unfocusedBorderColor = colors.border,
+                            cursorColor = colors.accentPrimary
                         ),
                         shape = RoundedCornerShape(8.dp)
                     )
@@ -286,37 +410,41 @@ fun SettingsScreen(
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(8.dp)
                         ) {
-                            Text("デフォルトに戻す", color = TxtSecondary, fontSize = 12.sp)
+                            Text("初期化", color = colors.textSecondary, fontSize = 12.sp)
                         }
                         Button(
                             onClick = { onSaveSystemPrompt(promptDraft) },
                             modifier = Modifier.weight(1f),
-                            colors = ButtonDefaults.buttonColors(containerColor = SkyAccent, contentColor = BgDark),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.accentPrimary,
+                                contentColor = colors.bg
+                            ),
                             shape = RoundedCornerShape(8.dp)
                         ) {
-                            Text("保存して反映", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            Text("保存", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         }
                     }
                 }
 
-                // 4. Individual Tool ON/OFF (Context Saving)
+                // 5. Tools ON/OFF + Live Mini Context Graph
                 SettingsSectionCard(
-                    title = "ツール個別 ON/OFF（${state.enabledToolIds.size} / ${ToolCatalog.all.size} 有効）"
+                    title = "ツール (${state.enabledToolIds.size}/${ToolCatalog.all.size})"
                 ) {
-                    Text(
-                        text = "不要なツールを OFF にすると、LiteRT-LM のプロンプトからツール定義が除外されコンテキストを節約できます。",
-                        color = TxtSecondary,
-                        fontSize = 11.sp
+                    ContextUsageBar(
+                        promptTokens = promptTokens,
+                        toolsTokens = toolsTokens,
+                        maxTokens = state.maxContextTokens,
+                        compact = true
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         TextButton(onClick = { onSetAllTools(true) }) {
-                            Text("すべてON", color = SkyAccent, fontSize = 11.sp)
+                            Text("全ON", color = colors.accentPrimary, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
                         }
                         TextButton(onClick = { onSetAllTools(false) }) {
-                            Text("すべてOFF", color = WarnAccent, fontSize = 11.sp)
+                            Text("全OFF", color = colors.accentWarn, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
                         }
                     }
-                    HorizontalDivider(color = HairBorder, thickness = 1.dp)
+                    HorizontalDivider(color = colors.border, thickness = 1.dp)
                     for (tool in ToolCatalog.all) {
                         val enabled = tool.id in state.enabledToolIds
                         Row(
@@ -327,36 +455,32 @@ fun SettingsScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "${tool.displayName} (${tool.id})",
-                                    color = if (enabled) TxtPrimary else TxtSecondary,
-                                    fontSize = 12.sp,
+                                    text = tool.displayName,
+                                    color = if (enabled) colors.textPrimary else colors.textSecondary,
+                                    fontSize = 13.sp,
                                     fontWeight = FontWeight.SemiBold
                                 )
                                 Text(
-                                    text = "${tool.category} · ${tool.description}",
-                                    color = TxtSecondary.copy(alpha = 0.8f),
-                                    fontSize = 10.sp
+                                    text = "${tool.id} · ~${tool.estimatedTokens}t",
+                                    color = colors.textSecondary.copy(alpha = 0.75f),
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace
                                 )
                             }
                             Switch(
                                 checked = enabled,
                                 onCheckedChange = { onToggleTool(tool.id, it) },
                                 colors = SwitchDefaults.colors(
-                                    checkedThumbColor = BgDark,
-                                    checkedTrackColor = TealAccent
+                                    checkedThumbColor = colors.bg,
+                                    checkedTrackColor = colors.accentSecondary
                                 )
                             )
                         }
                     }
                 }
 
-                // 5. Periodic Execution Tasks
-                SettingsSectionCard(title = "定期実行タスク (${state.scheduledTasks.size}件)") {
-                    Text(
-                        text = "指定間隔ごとにバックグラウンドで Gemma 4 を自動実行し、結果をチャット履歴と通知へ保存します。",
-                        color = TxtSecondary,
-                        fontSize = 11.sp
-                    )
+                // 6. Periodic Tasks
+                SettingsSectionCard(title = "定期実行 (${state.scheduledTasks.size})") {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -364,30 +488,27 @@ fun SettingsScreen(
                         Button(
                             onClick = { showAddScheduleDialog = true },
                             modifier = Modifier.weight(1f),
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1A2940), contentColor = SkyAccent),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.chipSelectedBg,
+                                contentColor = colors.accentPrimary
+                            ),
                             shape = RoundedCornerShape(8.dp)
                         ) {
                             Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("定期タスクを追加", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            Text("追加", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                         }
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                             OutlinedButton(
                                 onClick = { notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) },
                                 shape = RoundedCornerShape(8.dp)
                             ) {
-                                Text("通知許可", color = TxtSecondary, fontSize = 11.sp)
+                                Text("通知", color = colors.textSecondary, fontSize = 11.sp)
                             }
                         }
                     }
 
-                    if (state.scheduledTasks.isEmpty()) {
-                        Text(
-                            text = "登録済みの定期タスクはありません。",
-                            color = TxtSecondary.copy(alpha = 0.7f),
-                            fontSize = 11.sp
-                        )
-                    } else {
+                    if (state.scheduledTasks.isNotEmpty()) {
                         val fmt = remember { SimpleDateFormat("MM/dd HH:mm", Locale.JAPAN) }
                         for (task in state.scheduledTasks) {
                             ScheduleTaskRow(
@@ -401,12 +522,12 @@ fun SettingsScreen(
                     }
                 }
 
-                // 6. Permissions & Model Status
-                SettingsSectionCard(title = "権限・モデル状態") {
+                // 7. System / Permissions
+                SettingsSectionCard(title = "システム") {
                     val inv = state.inventory
                     Text(
-                        text = "LLM: ${if (inv?.isLlmReady == true) "配置済み" else "未配置"} / VAD: ${if (inv?.isVadReady == true) "OK" else "未"} / STT: ${if (inv?.isSttReady == true) "OK" else "未"} / Kokoro: ${if (inv?.isTtsReady == true) "OK" else "未"}",
-                        color = TxtSecondary,
+                        text = "LLM:${if (inv?.isLlmReady == true) "OK" else "-"}  VAD:${if (inv?.isVadReady == true) "OK" else "-"}  STT:${if (inv?.isSttReady == true) "OK" else "-"}  TTS:${if (state.androidTtsReady) "OK" else "-"}",
+                        color = colors.textSecondary,
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace
                     )
@@ -414,19 +535,19 @@ fun SettingsScreen(
                         Button(
                             onClick = onRequestAllFilesAccess,
                             modifier = Modifier.fillMaxWidth(),
-                            colors = ButtonDefaults.buttonColors(containerColor = WarnAccent, contentColor = BgDark),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.accentWarn,
+                                contentColor = colors.bg
+                            ),
                             shape = RoundedCornerShape(8.dp)
                         ) {
-                            Text("全ファイルアクセス権限を許可", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            Text("ストレージ権限", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         }
                     } else {
-                        Text("内部ストレージ権限: 許可済み (/storage/emulated/0)", color = TealAccent, fontSize = 11.sp)
-                    }
-                    inv?.llmModelFile?.parentFile?.absolutePath?.let { path ->
                         Text(
-                            text = "モデルディレクトリ: $path",
-                            color = TxtSecondary.copy(alpha = 0.65f),
-                            fontSize = 10.sp,
+                            text = "STORAGE: OK",
+                            color = colors.accentSecondary,
+                            fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace
                         )
                     }
@@ -447,24 +568,150 @@ fun SettingsScreen(
 }
 
 @Composable
+private fun ContextUsageBar(
+    promptTokens: Int,
+    toolsTokens: Int,
+    maxTokens: Int,
+    compact: Boolean = false
+) {
+    val colors = LocalMonolithColors.current
+    val safeMax = maxTokens.coerceAtLeast(1)
+    val usedTotal = (promptTokens + toolsTokens).coerceAtMost(safeMax)
+    val freeTokens = (safeMax - usedTotal).coerceAtLeast(0)
+    val usedPercent = ((usedTotal.toFloat() / safeMax.toFloat()) * 100f).toInt().coerceIn(0, 100)
+
+    val targetPromptRatio = (promptTokens.toFloat() / safeMax.toFloat()).coerceIn(0f, 1f)
+    val targetToolsRatio = (toolsTokens.toFloat() / safeMax.toFloat()).coerceIn(0f, (1f - targetPromptRatio).coerceAtLeast(0f))
+
+    val animPromptRatio by animateFloatAsState(
+        targetValue = targetPromptRatio,
+        animationSpec = tween(durationMillis = 360, easing = FastOutSlowInEasing),
+        label = "promptRatio"
+    )
+    val animToolsRatio by animateFloatAsState(
+        targetValue = targetToolsRatio,
+        animationSpec = tween(durationMillis = 360, easing = FastOutSlowInEasing),
+        label = "toolsRatio"
+    )
+
+    val pctColor = when {
+        usedPercent >= 75 -> colors.accentDanger
+        usedPercent >= 50 -> colors.accentWarn
+        else -> colors.accentSecondary
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(if (compact) 5.dp else 8.dp)) {
+        // Horizontal stacked bar
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(if (compact) 10.dp else 14.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .border(1.dp, colors.border, RoundedCornerShape(999.dp))
+        ) {
+            val w = size.width
+            val h = size.height
+            val r = CornerRadius(h / 2f, h / 2f)
+
+            // Free track background
+            drawRoundRect(
+                color = colors.bg,
+                topLeft = Offset.Zero,
+                size = Size(w, h),
+                cornerRadius = r
+            )
+
+            // Prompt segment
+            val promptW = (w * animPromptRatio).coerceAtLeast(if (promptTokens > 0) 4f else 0f)
+            if (promptW > 0f) {
+                drawRect(
+                    color = colors.accentPrimary,
+                    topLeft = Offset.Zero,
+                    size = Size(promptW.coerceAtMost(w), h)
+                )
+            }
+
+            // Tools segment
+            val toolsW = (w * animToolsRatio).coerceAtLeast(if (toolsTokens > 0) 4f else 0f)
+            if (toolsW > 0f && promptW < w) {
+                drawRect(
+                    color = colors.accentWarn,
+                    topLeft = Offset(promptW, 0f),
+                    size = Size(toolsW.coerceAtMost(w - promptW), h)
+                )
+            }
+        }
+
+        // Compact color legend
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                LegendDot(color = colors.accentPrimary, label = "プロンプト $promptTokens")
+                LegendDot(color = colors.accentWarn, label = "ツール $toolsTokens")
+                if (!compact) {
+                    LegendDot(color = colors.border, label = "空き $freeTokens")
+                }
+            }
+            Text(
+                text = "${usedPercent}%",
+                color = pctColor,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold
+            )
+        }
+    }
+}
+
+@Composable
+private fun LegendDot(color: Color, label: String) {
+    val colors = LocalMonolithColors.current
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(7.dp)
+                .clip(CircleShape)
+                .background(color)
+        )
+        Text(
+            text = label,
+            color = colors.textSecondary,
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace
+        )
+    }
+}
+
+@Composable
 private fun SettingsSectionCard(
     title: String,
     content: @Composable () -> Unit
 ) {
+    val colors = LocalMonolithColors.current
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
-            .background(PanelDark)
-            .border(1.dp, HairBorder, RoundedCornerShape(12.dp))
+            .background(colors.surface)
+            .border(1.dp, colors.border, RoundedCornerShape(12.dp))
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Text(
             text = title,
-            color = TxtPrimary,
-            fontSize = 14.sp,
-            fontWeight = FontWeight.Bold
+            color = colors.textPrimary,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
+            fontFamily = FontFamily.Monospace
         )
         content()
     }
@@ -478,18 +725,19 @@ private fun ChoiceChipBox(
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
+    val colors = LocalMonolithColors.current
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(6.dp))
-            .background(if (selected) Color(0xFF1A2940) else BgDark)
-            .border(1.dp, if (selected) accent else HairBorder, RoundedCornerShape(6.dp))
+            .background(if (selected) colors.chipSelectedBg else colors.bg)
+            .border(1.dp, if (selected) accent else colors.border, RoundedCornerShape(6.dp))
             .clickable { onClick() }
             .padding(horizontal = 10.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
             text = label,
-            color = if (selected) accent else TxtSecondary,
+            color = if (selected) accent else colors.textSecondary,
             fontSize = 12.sp,
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.Bold
@@ -505,43 +753,44 @@ private fun ScheduleTaskRow(
     onRunNow: () -> Unit,
     onDelete: () -> Unit
 ) {
+    val colors = LocalMonolithColors.current
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
-            .background(CardDark)
-            .border(1.dp, HairBorder, RoundedCornerShape(8.dp))
+            .background(colors.card)
+            .border(1.dp, colors.border, RoundedCornerShape(8.dp))
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(modifier = Modifier.weight(1f)) {
-                Text(task.name, color = TxtPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Text(task.name, color = colors.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 Text(
-                    text = "間隔: ${formatInterval(task.intervalMinutes)} · ${task.lastStatus}" +
+                    text = "${formatInterval(task.intervalMinutes)} · ${task.lastStatus}" +
                         if (task.lastRunAtMs > 0L) " (${fmt.format(Date(task.lastRunAtMs))})" else "",
-                    color = TxtSecondary,
+                    color = colors.textSecondary,
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace
                 )
             }
             IconButton(onClick = onRunNow, modifier = Modifier.size(32.dp)) {
-                Icon(Icons.Default.PlayArrow, contentDescription = "今すぐ実行", tint = TealAccent, modifier = Modifier.size(18.dp))
+                Icon(Icons.Default.PlayArrow, contentDescription = "実行", tint = colors.accentSecondary, modifier = Modifier.size(18.dp))
             }
             IconButton(onClick = onDelete, modifier = Modifier.size(32.dp)) {
-                Icon(Icons.Default.DeleteOutline, contentDescription = "削除", tint = TxtSecondary, modifier = Modifier.size(17.dp))
+                Icon(Icons.Default.DeleteOutline, contentDescription = "削除", tint = colors.textSecondary, modifier = Modifier.size(17.dp))
             }
             Switch(
                 checked = task.enabled,
                 onCheckedChange = onToggle,
-                colors = SwitchDefaults.colors(checkedThumbColor = BgDark, checkedTrackColor = TealAccent)
+                colors = SwitchDefaults.colors(checkedThumbColor = colors.bg, checkedTrackColor = colors.accentSecondary)
             )
         }
-        Text(task.prompt, color = TxtSecondary, fontSize = 11.sp, maxLines = 2)
+        Text(task.prompt, color = colors.textSecondary, fontSize = 11.sp, maxLines = 2)
         if (task.lastOutputPreview.isNotBlank()) {
             Text(
-                text = "前回結果: ${task.lastOutputPreview}",
-                color = SkyAccent.copy(alpha = 0.85f),
+                text = task.lastOutputPreview,
+                color = colors.accentPrimary.copy(alpha = 0.85f),
                 fontSize = 10.sp,
                 maxLines = 2
             )
@@ -554,46 +803,46 @@ private fun AddScheduleDialog(
     onConfirm: (name: String, prompt: String, intervalMin: Long) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val colors = LocalMonolithColors.current
     var name by remember { mutableStateOf("") }
     var prompt by remember { mutableStateOf("") }
-    val intervals = listOf(15L to "15分", 30L to "30分", 60L to "1時間", 180L to "3時間", 360L to "6時間", 720L to "12時間", 1440L to "24時間")
+    val intervals = listOf(15L to "15m", 30L to "30m", 60L to "1h", 180L to "3h", 360L to "6h", 720L to "12h", 1440L to "24h")
     var selectedInterval by remember { mutableStateOf(60L) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = PanelDark,
-        titleContentColor = TxtPrimary,
-        title = { Text("定期実行タスクを追加", fontWeight = FontWeight.Bold) },
+        containerColor = colors.surface,
+        titleContentColor = colors.textPrimary,
+        title = { Text("定期実行", fontWeight = FontWeight.Bold) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
-                    label = { Text("タスク名", fontSize = 12.sp) },
+                    label = { Text("名前", fontSize = 12.sp) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                     colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = TxtPrimary,
-                        unfocusedTextColor = TxtPrimary,
-                        focusedBorderColor = SkyAccent,
-                        unfocusedBorderColor = HairBorder
+                        focusedTextColor = colors.textPrimary,
+                        unfocusedTextColor = colors.textPrimary,
+                        focusedBorderColor = colors.accentPrimary,
+                        unfocusedBorderColor = colors.border
                     )
                 )
                 OutlinedTextField(
                     value = prompt,
                     onValueChange = { prompt = it },
-                    label = { Text("実行するプロンプト", fontSize = 12.sp) },
+                    label = { Text("プロンプト", fontSize = 12.sp) },
                     minLines = 3,
                     maxLines = 5,
                     modifier = Modifier.fillMaxWidth(),
                     colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = TxtPrimary,
-                        unfocusedTextColor = TxtPrimary,
-                        focusedBorderColor = SkyAccent,
-                        unfocusedBorderColor = HairBorder
+                        focusedTextColor = colors.textPrimary,
+                        unfocusedTextColor = colors.textPrimary,
+                        focusedBorderColor = colors.accentPrimary,
+                        unfocusedBorderColor = colors.border
                     )
                 )
-                Text("実行間隔", color = TxtPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -604,7 +853,7 @@ private fun AddScheduleDialog(
                         ChoiceChipBox(
                             label = label,
                             selected = selectedInterval == mins,
-                            accent = TealAccent,
+                            accent = colors.accentSecondary,
                             onClick = { selectedInterval = mins }
                         )
                     }
@@ -616,17 +865,17 @@ private fun AddScheduleDialog(
                 enabled = prompt.isNotBlank(),
                 onClick = { onConfirm(name, prompt, selectedInterval) }
             ) {
-                Text("追加", color = SkyAccent, fontWeight = FontWeight.Bold)
+                Text("追加", color = colors.accentPrimary, fontWeight = FontWeight.Bold)
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("キャンセル", color = TxtSecondary)
+                Text("キャンセル", color = colors.textSecondary)
             }
         }
     )
 }
 
 private fun formatInterval(minutes: Long): String {
-    return if (minutes >= 60L && minutes % 60L == 0L) "${minutes / 60L}時間ごと" else "${minutes}分ごと"
+    return if (minutes >= 60L && minutes % 60L == 0L) "${minutes / 60L}h" else "${minutes}m"
 }

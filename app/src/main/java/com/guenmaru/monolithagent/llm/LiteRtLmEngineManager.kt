@@ -24,13 +24,16 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Single-owner manager for LiteRT-LM Engine and Conversation.
- * Supports multimodal vision input (Content.ImageFile), custom system prompt,
- * and per-tool registration to save context tokens.
+ * Supports multimodal vision input (Content.ImageFile), automatic current date/time injection,
+ * custom system prompt, and per-tool registration to save context tokens.
  */
 class LiteRtLmEngineManager(
     private val appContext: Context,
@@ -48,6 +51,7 @@ class LiteRtLmEngineManager(
     private var activeMaxTokens: Int = 8192
     private var activeSystemPrompt: String = AppSettingsRepository.DEFAULT_SYSTEM_PROMPT
     private var activeEnabledToolIds: Set<String> = ToolCatalog.defaultEnabledIds
+    private var activeMemoryFolderPath: String = AppSettingsRepository.DEFAULT_MEMORY_FOLDER_PATH
     private val isClosed = AtomicBoolean(false)
 
     val isReady: Boolean get() = engine != null && conversation != null
@@ -61,6 +65,7 @@ class LiteRtLmEngineManager(
         maxNumTokens: Int = 8192,
         systemPrompt: String = AppSettingsRepository.DEFAULT_SYSTEM_PROMPT,
         enabledToolIds: Set<String> = ToolCatalog.defaultEnabledIds,
+        memoryFolderPath: String = AppSettingsRepository.DEFAULT_MEMORY_FOLDER_PATH,
         initialHistory: List<ChatMessage> = emptyList()
     ): Result<String> = withContext(dispatcher) {
         runCatching {
@@ -69,7 +74,6 @@ class LiteRtLmEngineManager(
 
             val cacheDir = File(appContext.cacheDir, "litertlm_cache").apply { mkdirs() }
 
-            // Try vision-enabled configs first, gracefully falling back to text-only if the model lacks a vision encoder
             val attempts: List<Triple<Backend, Backend?, String>> = if (preferGpu) {
                 listOf(
                     Triple(Backend.GPU(), Backend.GPU(), "GPU"),
@@ -122,6 +126,7 @@ class LiteRtLmEngineManager(
             activeMaxTokens = maxNumTokens
             activeSystemPrompt = systemPrompt.ifBlank { AppSettingsRepository.DEFAULT_SYSTEM_PROMPT }
             activeEnabledToolIds = enabledToolIds
+            activeMemoryFolderPath = memoryFolderPath.trim().ifBlank { AppSettingsRepository.DEFAULT_MEMORY_FOLDER_PATH }
             conversation = createUnifiedConversation(readyEngine, initialHistory)
             chosenLabel
         }
@@ -137,12 +142,15 @@ class LiteRtLmEngineManager(
             onToolLog = onToolLog
         )
 
+        val nowStr = SimpleDateFormat("yyyy-MM-dd (E) HH:mm", Locale.JAPAN).format(Date())
         val basePrompt = activeSystemPrompt.ifBlank { AppSettingsRepository.DEFAULT_SYSTEM_PROMPT }
+        val memPathFull = if (activeMemoryFolderPath.startsWith("/")) activeMemoryFolderPath else "/storage/emulated/0/$activeMemoryFolderPath"
+        val runtimeContext = "$basePrompt\n\n現在日時: $nowStr JST（最新情報の検索時はこの年・日付を基準にすること）\n共有メモリフォルダ: $memPathFull（記憶・STATUS.md・進捗の参照や編集はこのフォルダを基準に行うこと）"
         val historyBlock = buildHistoryContext(history)
         val fullSystemPrompt = if (historyBlock.isBlank()) {
-            basePrompt
+            runtimeContext
         } else {
-            "$basePrompt\n\n以下はこのセッションのこれまでの会話履歴です。文脈を引き継いで応答してください。\n$historyBlock"
+            "$runtimeContext\n\n以下はこのセッションのこれまでの会話履歴です。文脈を引き継いで応答してください。\n$historyBlock"
         }
 
         return readyEngine.createConversation(
@@ -181,7 +189,8 @@ class LiteRtLmEngineManager(
     suspend fun resetConversation(
         history: List<ChatMessage> = emptyList(),
         systemPrompt: String? = null,
-        enabledToolIds: Set<String>? = null
+        enabledToolIds: Set<String>? = null,
+        memoryFolderPath: String? = null
     ): Result<Unit> = withContext(dispatcher) {
         runCatching {
             val eng = engine ?: throw IllegalStateException("Engine not initialized")
@@ -190,6 +199,9 @@ class LiteRtLmEngineManager(
             }
             if (enabledToolIds != null) {
                 activeEnabledToolIds = enabledToolIds
+            }
+            if (memoryFolderPath != null) {
+                activeMemoryFolderPath = memoryFolderPath.trim().ifBlank { AppSettingsRepository.DEFAULT_MEMORY_FOLDER_PATH }
             }
             conversation?.let { conv ->
                 runCatching { conv.close() }
@@ -224,12 +236,12 @@ class LiteRtLmEngineManager(
                 else -> ToolChoice.Auto
             }
 
-            val useImage = !imageFilePath.isNullOrBlank() && activeVisionEnabled && File(imageFilePath).exists()
+            val validImagePath = imageFilePath?.takeIf { it.isNotBlank() && activeVisionEnabled && File(it).exists() }
 
-            val flow = if (useImage) {
+            val flow = if (validImagePath != null) {
                 val multimodalContents = Contents.of(
                     listOf(
-                        Content.ImageFile(imageFilePath!!),
+                        Content.ImageFile(validImagePath),
                         Content.Text(prompt)
                     )
                 )

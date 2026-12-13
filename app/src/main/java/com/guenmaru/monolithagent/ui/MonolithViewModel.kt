@@ -15,6 +15,7 @@ import com.guenmaru.monolithagent.audio.SherpaVoiceEngine
 import com.guenmaru.monolithagent.audio.VoicePipelineController
 import com.guenmaru.monolithagent.audio.VoiceState
 import com.guenmaru.monolithagent.data.AppSettingsRepository
+import com.guenmaru.monolithagent.data.AppThemeMode
 import com.guenmaru.monolithagent.data.SessionRepository
 import com.guenmaru.monolithagent.data.ToolCatalog
 import com.guenmaru.monolithagent.data.TtsEngineMode
@@ -48,6 +49,7 @@ data class MonolithUiState(
     val llmReady: Boolean = false,
     val llmBackend: String = "NONE",
     val supportsVision: Boolean = false,
+    val themeMode: AppThemeMode = AppThemeMode.TERMINAL_BLACK,
     val maxContextTokens: Int = 8192,
     val ttsEngineMode: TtsEngineMode = TtsEngineMode.ANDROID,
     val ttsSpeakerId: Int = SherpaVoiceEngine.DEFAULT_JP_SPEAKER_ID,
@@ -55,6 +57,7 @@ data class MonolithUiState(
     val androidTtsReady: Boolean = false,
     val systemPrompt: String = AppSettingsRepository.DEFAULT_SYSTEM_PROMPT,
     val enabledToolIds: Set<String> = ToolCatalog.defaultEnabledIds,
+    val memoryFolderPath: String = AppSettingsRepository.DEFAULT_MEMORY_FOLDER_PATH,
     val scheduledTasks: List<ScheduledTask> = emptyList(),
     val voiceReady: Boolean = false,
     val statusBanner: String = "モデルをスキャン中...",
@@ -80,12 +83,14 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
 
     private val _uiState = MutableStateFlow(
         MonolithUiState(
+            themeMode = initialSettings.themeMode,
             maxContextTokens = initialSettings.maxContextTokens,
             ttsEngineMode = initialSettings.ttsEngineMode,
             ttsSpeakerId = initialSettings.ttsSpeakerId,
             ttsSpeechRate = initialSettings.ttsSpeechRate,
             systemPrompt = initialSettings.systemPrompt,
             enabledToolIds = initialSettings.enabledToolIds,
+            memoryFolderPath = initialSettings.memoryFolderPath,
             scheduledTasks = scheduleRepo.loadAll()
         )
     )
@@ -345,6 +350,12 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
 
     // ---- Settings ----
 
+    fun setThemeMode(mode: AppThemeMode) {
+        if (mode == _uiState.value.themeMode) return
+        settingsRepo.saveThemeMode(mode)
+        _uiState.update { it.copy(themeMode = mode) }
+    }
+
     fun setMaxContextTokens(tokens: Int) {
         if (tokens == _uiState.value.maxContextTokens) return
         settingsRepo.saveMaxContextTokens(tokens)
@@ -437,6 +448,13 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         saveSystemPrompt(AppSettingsRepository.DEFAULT_SYSTEM_PROMPT)
     }
 
+    fun saveMemoryFolderPath(path: String) {
+        val clean = path.trim().trimStart('/').ifBlank { AppSettingsRepository.DEFAULT_MEMORY_FOLDER_PATH }
+        settingsRepo.saveMemoryFolderPath(clean)
+        _uiState.update { it.copy(memoryFolderPath = clean, statusBanner = "Memory: $clean") }
+        applyConversationSettings()
+    }
+
     fun toggleTool(toolId: String, enabled: Boolean) {
         val updated = if (enabled) {
             _uiState.value.enabledToolIds + toolId
@@ -462,7 +480,8 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             llmManager.resetConversation(
                 history = state.messages,
                 systemPrompt = state.systemPrompt,
-                enabledToolIds = state.enabledToolIds
+                enabledToolIds = state.enabledToolIds,
+                memoryFolderPath = state.memoryFolderPath
             )
         }
     }
@@ -525,6 +544,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     maxNumTokens = targetTokens,
                     systemPrompt = stateSnap.systemPrompt,
                     enabledToolIds = stateSnap.enabledToolIds,
+                    memoryFolderPath = stateSnap.memoryFolderPath,
                     initialHistory = stateSnap.messages
                 )
                 res.onSuccess { chosen ->
