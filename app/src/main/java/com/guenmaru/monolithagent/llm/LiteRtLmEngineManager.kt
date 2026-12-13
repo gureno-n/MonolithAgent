@@ -29,7 +29,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Single-owner manager for LiteRT-LM Engine and Conversation.
- * Supports custom system prompt and per-tool registration to save context tokens.
+ * Supports multimodal vision input (Content.ImageFile), custom system prompt,
+ * and per-tool registration to save context tokens.
  */
 class LiteRtLmEngineManager(
     private val appContext: Context,
@@ -43,6 +44,7 @@ class LiteRtLmEngineManager(
     private var engine: Engine? = null
     private var conversation: Conversation? = null
     private var activeBackendName: String = "NONE"
+    private var activeVisionEnabled: Boolean = false
     private var activeMaxTokens: Int = 8192
     private var activeSystemPrompt: String = AppSettingsRepository.DEFAULT_SYSTEM_PROMPT
     private var activeEnabledToolIds: Set<String> = ToolCatalog.defaultEnabledIds
@@ -50,6 +52,7 @@ class LiteRtLmEngineManager(
 
     val isReady: Boolean get() = engine != null && conversation != null
     val backendLabel: String get() = activeBackendName
+    val supportsVision: Boolean get() = activeVisionEnabled
     val maxTokens: Int get() = activeMaxTokens
 
     suspend fun initialize(
@@ -65,22 +68,36 @@ class LiteRtLmEngineManager(
             Engine.setNativeMinLogSeverity(LogSeverity.ERROR)
 
             val cacheDir = File(appContext.cacheDir, "litertlm_cache").apply { mkdirs() }
-            val backends = if (preferGpu) {
-                listOf(Backend.GPU() to "GPU", Backend.CPU() to "CPU")
+
+            // Try vision-enabled configs first, gracefully falling back to text-only if the model lacks a vision encoder
+            val attempts: List<Triple<Backend, Backend?, String>> = if (preferGpu) {
+                listOf(
+                    Triple(Backend.GPU(), Backend.GPU(), "GPU"),
+                    Triple(Backend.GPU(), Backend.CPU(), "GPU"),
+                    Triple(Backend.GPU(), null, "GPU"),
+                    Triple(Backend.CPU(), Backend.CPU(), "CPU"),
+                    Triple(Backend.CPU(), null, "CPU")
+                )
             } else {
-                listOf(Backend.CPU() to "CPU")
+                listOf(
+                    Triple(Backend.CPU(), Backend.CPU(), "CPU"),
+                    Triple(Backend.CPU(), null, "CPU")
+                )
             }
 
             var initializedEngine: Engine? = null
             var chosenLabel = "CPU"
+            var visionOk = false
             var lastErr: Throwable? = null
 
-            for ((backend, label) in backends) {
+            for ((backend, visionBackend, label) in attempts) {
                 val candidate = Engine(
                     EngineConfig(
                         modelPath = modelFile.absolutePath,
                         backend = backend,
+                        visionBackend = visionBackend,
                         maxNumTokens = maxNumTokens,
+                        maxNumImages = if (visionBackend != null) 4 else null,
                         cacheDir = cacheDir.absolutePath
                     )
                 )
@@ -88,9 +105,11 @@ class LiteRtLmEngineManager(
                     candidate.initialize()
                     initializedEngine = candidate
                     chosenLabel = label
+                    visionOk = visionBackend != null
                     break
                 } catch (t: Throwable) {
                     lastErr = t
+                    runCatching { candidate.close() }
                 }
             }
 
@@ -99,6 +118,7 @@ class LiteRtLmEngineManager(
 
             engine = readyEngine
             activeBackendName = chosenLabel
+            activeVisionEnabled = visionOk
             activeMaxTokens = maxNumTokens
             activeSystemPrompt = systemPrompt.ifBlank { AppSettingsRepository.DEFAULT_SYSTEM_PROMPT }
             activeEnabledToolIds = enabledToolIds
@@ -136,7 +156,7 @@ class LiteRtLmEngineManager(
     }
 
     private fun buildHistoryContext(history: List<ChatMessage>): String {
-        val valid = history.filter { it.text.isNotBlank() && it.role != MessageRole.SYSTEM }
+        val valid = history.filter { (it.text.isNotBlank() || it.attachmentName != null) && it.role != MessageRole.SYSTEM }
         if (valid.isEmpty()) return ""
         val maxHistoryChars = when {
             activeMaxTokens >= 16384 -> 10000
@@ -148,7 +168,8 @@ class LiteRtLmEngineManager(
         var total = 0
         for (msg in recent) {
             val prefix = if (msg.role == MessageRole.USER) "User: " else "Assistant: "
-            val snippet = msg.text.replace("\n", " ").take(500)
+            val attachNote = if (msg.attachmentName != null) "[添付:${msg.attachmentName}] " else ""
+            val snippet = (attachNote + msg.text).replace("\n", " ").take(500)
             val line = "$prefix$snippet\n"
             if (total + line.length > maxHistoryChars) break
             sb.append(line)
@@ -180,6 +201,7 @@ class LiteRtLmEngineManager(
     suspend fun streamReply(
         userText: String,
         mode: InteractionMode,
+        imageFilePath: String? = null,
         onThoughtDelta: (String) -> Unit,
         onTextDelta: (String) -> Unit
     ): Result<Unit> = withContext(dispatcher) {
@@ -202,17 +224,41 @@ class LiteRtLmEngineManager(
                 else -> ToolChoice.Auto
             }
 
-            conv.sendMessageAsync(
-                prompt,
-                emptyMap(),
-                null,
-                null,
-                null,
-                null,
-                thinkingConfig,
-                null,
-                toolChoice
-            )
+            val useImage = !imageFilePath.isNullOrBlank() && activeVisionEnabled && File(imageFilePath).exists()
+
+            val flow = if (useImage) {
+                val multimodalContents = Contents.of(
+                    listOf(
+                        Content.ImageFile(imageFilePath!!),
+                        Content.Text(prompt)
+                    )
+                )
+                conv.sendMessageAsync(
+                    multimodalContents,
+                    emptyMap(),
+                    null,
+                    null,
+                    null,
+                    null,
+                    thinkingConfig,
+                    null,
+                    toolChoice
+                )
+            } else {
+                conv.sendMessageAsync(
+                    prompt,
+                    emptyMap(),
+                    null,
+                    null,
+                    null,
+                    null,
+                    thinkingConfig,
+                    null,
+                    toolChoice
+                )
+            }
+
+            flow
                 .catch { throw it }
                 .collect { msg: Message ->
                     val thoughtChunk = msg.channels["thought"].orEmpty()
@@ -248,6 +294,7 @@ class LiteRtLmEngineManager(
         }
         engine = null
         activeBackendName = "NONE"
+        activeVisionEnabled = false
     }
 
     private fun extractText(message: Message): String {

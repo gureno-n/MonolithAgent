@@ -1,8 +1,12 @@
 package com.guenmaru.monolithagent.ui
 
 import android.app.Application
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.guenmaru.monolithagent.audio.AndroidTtsEngine
@@ -21,6 +25,7 @@ import com.guenmaru.monolithagent.model.InteractionMode
 import com.guenmaru.monolithagent.model.MessageRole
 import com.guenmaru.monolithagent.model.ModelInventory
 import com.guenmaru.monolithagent.model.ModelPaths
+import com.guenmaru.monolithagent.model.PendingAttachment
 import com.guenmaru.monolithagent.schedule.ScheduleManager
 import com.guenmaru.monolithagent.schedule.ScheduleRepository
 import com.guenmaru.monolithagent.schedule.ScheduledTask
@@ -32,6 +37,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.File
+import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -41,6 +47,7 @@ data class MonolithUiState(
     val isInitializing: Boolean = false,
     val llmReady: Boolean = false,
     val llmBackend: String = "NONE",
+    val supportsVision: Boolean = false,
     val maxContextTokens: Int = 8192,
     val ttsEngineMode: TtsEngineMode = TtsEngineMode.ANDROID,
     val ttsSpeakerId: Int = SherpaVoiceEngine.DEFAULT_JP_SPEAKER_ID,
@@ -55,6 +62,7 @@ data class MonolithUiState(
     val activeSessionId: String = "",
     val activeSessionTitle: String = "新しいチャット",
     val messages: List<ChatMessage> = emptyList(),
+    val pendingAttachment: PendingAttachment? = null,
     val isGenerating: Boolean = false,
     val voiceState: VoiceState = VoiceState.IDLE,
     val isVoiceModeActive: Boolean = false,
@@ -162,6 +170,181 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    // ---- Attachment Handling (Images & Files / Google Drive via SAF) ----
+
+    fun attachFromUri(uri: Uri, forceImage: Boolean = false) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<Application>()
+            val resolver = app.contentResolver
+            val result = runCatching {
+                var displayName = "attachment"
+                var sizeBytes = 0L
+                resolver.query(uri, null, null, null, null)?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                        if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                            displayName = cursor.getString(nameIdx).ifBlank { "attachment" }
+                        }
+                        if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                            sizeBytes = cursor.getLong(sizeIdx)
+                        }
+                    }
+                }
+
+                val mimeType = resolver.getType(uri) ?: "application/octet-stream"
+                val ext = displayName.substringAfterLast('.', "").lowercase(Locale.US)
+                val isImage = forceImage ||
+                    mimeType.startsWith("image/") ||
+                    ext in setOf("jpg", "jpeg", "png", "webp", "bmp", "heic", "heif")
+
+                val attachDir = File(app.filesDir, "attachments").apply { mkdirs() }
+                val stamp = System.currentTimeMillis()
+
+                if (isImage) {
+                    val outFile = File(attachDir, "img_${stamp}.jpg")
+                    val savedSize = decodeAndSaveResizedJpeg(resolver, uri, outFile, maxEdgePx = 1024)
+                    PendingAttachment(
+                        displayName = displayName,
+                        localPath = outFile.absolutePath,
+                        mimeType = "image/jpeg",
+                        isImage = true,
+                        textPreview = null,
+                        sizeBytes = savedSize
+                    )
+                } else {
+                    val safeName = displayName.replace(Regex("[^\\p{L}\\p{N}._-]"), "_").take(80)
+                    val outFile = File(attachDir, "${stamp}_${safeName}")
+                    val maxCopyBytes = 20L * 1024L * 1024L
+                    var copied = 0L
+                    resolver.openInputStream(uri)?.use { input ->
+                        FileOutputStream(outFile).use { output ->
+                            val buf = ByteArray(16 * 1024)
+                            while (true) {
+                                val read = input.read(buf)
+                                if (read <= 0) break
+                                if (copied + read > maxCopyBytes) {
+                                    throw IllegalStateException("ファイルサイズが20MBを超えています")
+                                }
+                                output.write(buf, 0, read)
+                                copied += read
+                            }
+                        }
+                    } ?: throw IllegalStateException("ファイルを読み込めませんでした")
+
+                    val textContent = extractTextIfReadable(outFile, mimeType, ext, maxChars = 12000)
+                    PendingAttachment(
+                        displayName = displayName,
+                        localPath = outFile.absolutePath,
+                        mimeType = mimeType,
+                        isImage = false,
+                        textPreview = textContent,
+                        sizeBytes = if (sizeBytes > 0) sizeBytes else copied
+                    )
+                }
+            }
+
+            result.onSuccess { attachment ->
+                val kind = if (attachment.isImage) "画像" else "ファイル"
+                _uiState.update {
+                    it.copy(
+                        pendingAttachment = attachment,
+                        statusBanner = "${kind}を添付: ${attachment.displayName}"
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(statusBanner = "添付エラー: ${err.message}")
+                }
+            }
+        }
+    }
+
+    fun clearPendingAttachment() {
+        _uiState.update { it.copy(pendingAttachment = null) }
+    }
+
+    private fun decodeAndSaveResizedJpeg(
+        resolver: android.content.ContentResolver,
+        uri: Uri,
+        outFile: File,
+        maxEdgePx: Int
+    ): Long {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        val srcW = bounds.outWidth
+        val srcH = bounds.outHeight
+        if (srcW <= 0 || srcH <= 0) {
+            throw IllegalStateException("画像をデコードできませんでした")
+        }
+
+        var sampleSize = 1
+        while (srcW / sampleSize > maxEdgePx * 2 || srcH / sampleSize > maxEdgePx * 2) {
+            sampleSize *= 2
+        }
+
+        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        val decoded = resolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, decodeOpts)
+        } ?: throw IllegalStateException("画像の読み込みに失敗しました")
+
+        val finalBitmap = if (decoded.width > maxEdgePx || decoded.height > maxEdgePx) {
+            val scale = maxEdgePx.toFloat() / maxOf(decoded.width, decoded.height).toFloat()
+            val newW = (decoded.width * scale).toInt().coerceAtLeast(1)
+            val newH = (decoded.height * scale).toInt().coerceAtLeast(1)
+            Bitmap.createScaledBitmap(decoded, newW, newH, true).also {
+                if (it != decoded) decoded.recycle()
+            }
+        } else {
+            decoded
+        }
+
+        try {
+            FileOutputStream(outFile).use { fos ->
+                finalBitmap.compress(Bitmap.CompressFormat.JPEG, 88, fos)
+            }
+        } finally {
+            finalBitmap.recycle()
+        }
+        return outFile.length()
+    }
+
+    private fun extractTextIfReadable(
+        file: File,
+        mimeType: String,
+        ext: String,
+        maxChars: Int
+    ): String? {
+        val textExts = setOf(
+            "txt", "md", "markdown", "json", "jsonl", "csv", "tsv", "xml", "html", "htm",
+            "yaml", "yml", "toml", "ini", "cfg", "conf", "log", "properties",
+            "kt", "java", "py", "js", "ts", "tsx", "jsx", "c", "cpp", "h", "hpp",
+            "rs", "go", "sh", "bash", "sql", "css", "scss", "gradle", "kts", "tex"
+        )
+        val looksTextByMeta = mimeType.startsWith("text/") ||
+            mimeType.contains("json") ||
+            mimeType.contains("xml") ||
+            mimeType.contains("javascript") ||
+            ext in textExts
+
+        val sampleSize = minOf(file.length(), 4096L).toInt()
+        if (sampleSize <= 0) return ""
+        val head = ByteArray(sampleSize)
+        file.inputStream().use { it.read(head) }
+        val hasNullByte = head.any { it == 0.toByte() }
+        if (!looksTextByMeta && hasNullByte) return null
+        if (hasNullByte) return null
+
+        val raw = runCatching { file.readText(Charsets.UTF_8) }.getOrNull() ?: return null
+        return if (raw.length > maxChars) {
+            raw.take(maxChars) + "\n...（長文のため先頭${maxChars}文字のみ読み込み）"
+        } else {
+            raw
+        }
+    }
+
+    // ---- Settings ----
+
     fun setMaxContextTokens(tokens: Int) {
         if (tokens == _uiState.value.maxContextTokens) return
         settingsRepo.saveMaxContextTokens(tokens)
@@ -203,7 +386,6 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 }.getOrNull()
                 if (generated != null && generated.samples.isNotEmpty()) {
                     _uiState.update { it.copy(statusBanner = "Kokoro (#${state.ttsSpeakerId}) 合成成功 (${generated.samples.size} samples)") }
-                    // Play directly via temporary AudioTrack
                     playOneShotSamples(generated.samples, voiceEngine.ttsSampleRate)
                 } else {
                     _uiState.update { it.copy(statusBanner = "Kokoro合成失敗 → Android標準TTSを推奨") }
@@ -332,6 +514,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
 
             var llmOk = false
             var backend = "NONE"
+            var visionOk = false
             var banner = ""
 
             if (inv.isLlmReady) {
@@ -347,6 +530,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 res.onSuccess { chosen ->
                     llmOk = true
                     backend = chosen
+                    visionOk = llmManager.supportsVision
                 }.onFailure { err ->
                     banner = "LLM初期化エラー(${targetTokens / 1024}K): ${err.message}"
                 }
@@ -371,6 +555,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     isInitializing = false,
                     llmReady = llmOk,
                     llmBackend = backend,
+                    supportsVision = visionOk,
                     voiceReady = voiceOk,
                     statusBanner = banner
                 )
@@ -389,6 +574,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     activeSessionId = fresh.id,
                     activeSessionTitle = fresh.title,
                     messages = emptyList(),
+                    pendingAttachment = null,
                     recentToolLog = null
                 )
             }
@@ -413,6 +599,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     activeSessionId = target.id,
                     activeSessionTitle = target.title,
                     messages = target.messages,
+                    pendingAttachment = null,
                     recentToolLog = null
                 )
             }
@@ -440,6 +627,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                         activeSessionId = fresh.id,
                         activeSessionTitle = fresh.title,
                         messages = emptyList(),
+                        pendingAttachment = null,
                         recentToolLog = null
                     )
                 }
@@ -454,6 +642,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                         activeSessionId = next.id,
                         activeSessionTitle = next.title,
                         messages = next.messages,
+                        pendingAttachment = null,
                         recentToolLog = null
                     )
                 }
@@ -477,15 +666,34 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
 
         val targetMsg = state.messages[idx]
         val finalPrompt = (editedText ?: targetMsg.text).trim()
-        if (finalPrompt.isEmpty()) return
+        if (finalPrompt.isEmpty() && targetMsg.attachmentPath == null) return
 
         val preceding = state.messages.take(idx)
+        val carriedAttachment = if (targetMsg.attachmentPath != null && File(targetMsg.attachmentPath).exists()) {
+            PendingAttachment(
+                displayName = targetMsg.attachmentName ?: File(targetMsg.attachmentPath).name,
+                localPath = targetMsg.attachmentPath,
+                mimeType = if (targetMsg.isImageAttachment) "image/jpeg" else "application/octet-stream",
+                isImage = targetMsg.isImageAttachment,
+                textPreview = if (!targetMsg.isImageAttachment) {
+                    extractTextIfReadable(
+                        File(targetMsg.attachmentPath),
+                        "text/plain",
+                        File(targetMsg.attachmentPath).extension.lowercase(Locale.US),
+                        12000
+                    )
+                } else null,
+                sizeBytes = File(targetMsg.attachmentPath).length()
+            )
+        } else null
+
         viewModelScope.launch {
             stopGeneration()
             _uiState.update {
                 it.copy(
                     messages = preceding,
-                    activeSessionTitle = if (preceding.isEmpty()) finalPrompt.replace("\n", " ").take(28) else it.activeSessionTitle,
+                    pendingAttachment = carriedAttachment,
+                    activeSessionTitle = if (preceding.isEmpty()) finalPrompt.replace("\n", " ").take(28).ifBlank { "新しいチャット" } else it.activeSessionTitle,
                     recentToolLog = null
                 )
             }
@@ -506,7 +714,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         sb.appendLine("- Title: ${state.activeSessionTitle}")
         sb.appendLine("- Session ID: ${state.activeSessionId}")
         sb.appendLine("- Exported: ${fmt.format(Date())}")
-        sb.appendLine("- Backend: ${state.llmBackend} / Context: ${state.maxContextTokens} / TTS: ${state.ttsEngineMode.label} (#${state.ttsSpeakerId})")
+        sb.appendLine("- Backend: ${state.llmBackend} / Vision: ${state.supportsVision} / Context: ${state.maxContextTokens} / TTS: ${state.ttsEngineMode.label}")
         sb.appendLine()
         for (msg in state.messages) {
             val roleLabel = when (msg.role) {
@@ -516,6 +724,9 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             }
             val modeTag = if (msg.mode == InteractionMode.VOICE) " [VOICE]" else ""
             sb.appendLine("## $roleLabel$modeTag (${fmt.format(Date(msg.timestampMs))})")
+            if (msg.attachmentName != null) {
+                sb.appendLine("- Attachment: `${msg.attachmentName}`")
+            }
             if (msg.toolLogs.isNotEmpty()) {
                 sb.appendLine("### Tool Calls")
                 for (log in msg.toolLogs) sb.appendLine("- `$log`")
@@ -560,8 +771,29 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun sendUserMessage(rawText: String, mode: InteractionMode = InteractionMode.TEXT) {
-        val text = rawText.trim()
-        if (text.isEmpty() || !_uiState.value.llmReady) return
+        val stateNow = _uiState.value
+        val attachment = stateNow.pendingAttachment
+        val trimmed = rawText.trim()
+        if ((trimmed.isEmpty() && attachment == null) || !stateNow.llmReady) return
+
+        val displayUserText = when {
+            trimmed.isNotEmpty() -> trimmed
+            attachment?.isImage == true -> "この画像について説明してください。"
+            else -> "この添付ファイルの内容を確認してください。"
+        }
+
+        val llmPrompt = when {
+            attachment == null -> displayUserText
+            attachment.isImage -> displayUserText
+            attachment.textPreview != null -> {
+                "[添付ファイル: ${attachment.displayName}]\n```\n${attachment.textPreview}\n```\n\n$displayUserText"
+            }
+            else -> {
+                "[添付ファイル: ${attachment.displayName} (MIME: ${attachment.mimeType}, 保存パス: ${attachment.localPath})]\n" +
+                    "※テキスト以外のバイナリファイルです。必要に応じて説明または案内してください。\n\n$displayUserText"
+            }
+        }
+        val imagePathForLlm = if (attachment?.isImage == true) attachment.localPath else null
 
         activeGenJob?.cancel()
         llmManager.cancelActiveGeneration()
@@ -569,7 +801,14 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             voiceController.interruptOutput()
         }
 
-        val userMsg = ChatMessage(role = MessageRole.USER, text = text, mode = mode)
+        val userMsg = ChatMessage(
+            role = MessageRole.USER,
+            text = displayUserText,
+            mode = mode,
+            attachmentName = attachment?.displayName,
+            attachmentPath = attachment?.localPath,
+            isImageAttachment = attachment?.isImage == true
+        )
         val assistantMsg = ChatMessage(
             role = MessageRole.ASSISTANT,
             text = "",
@@ -582,15 +821,22 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
 
         _uiState.update { state ->
             val newTitle = if (state.messages.isEmpty()) {
-                text.replace("\n", " ").take(28).ifBlank { "新しいチャット" }
+                displayUserText.replace("\n", " ").take(28).ifBlank { "新しいチャット" }
             } else {
                 state.activeSessionTitle
+            }
+            val bannerMsg = if (imagePathForLlm != null && !state.supportsVision) {
+                "現在のモデルは画像入力非対応のためテキストのみ送信しました"
+            } else {
+                ""
             }
             state.copy(
                 activeSessionTitle = newTitle,
                 messages = state.messages + userMsg + assistantMsg,
+                pendingAttachment = null,
                 isGenerating = true,
-                recentToolLog = null
+                recentToolLog = null,
+                statusBanner = bannerMsg
             )
         }
         persistActiveSession()
@@ -601,8 +847,9 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
 
         activeGenJob = viewModelScope.launch(Dispatchers.Default) {
             val result = llmManager.streamReply(
-                userText = text,
+                userText = llmPrompt,
                 mode = mode,
+                imageFilePath = imagePathForLlm,
                 onThoughtDelta = { delta ->
                     updateAssistantMessage(assistantMsg.id) { msg ->
                         msg.copy(thought = msg.thought + delta)

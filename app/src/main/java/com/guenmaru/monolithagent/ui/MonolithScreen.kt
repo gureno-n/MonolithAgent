@@ -4,8 +4,10 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.BitmapFactory
 import android.widget.Toast
-import androidx.compose.animation.AnimatedVisibility
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Image
@@ -22,6 +24,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -38,11 +41,15 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
@@ -82,6 +89,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -97,8 +106,10 @@ import com.guenmaru.monolithagent.model.ChatMessage
 import com.guenmaru.monolithagent.model.ChatSession
 import com.guenmaru.monolithagent.model.InteractionMode
 import com.guenmaru.monolithagent.model.MessageRole
+import com.guenmaru.monolithagent.model.PendingAttachment
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -128,6 +139,30 @@ private fun shareText(context: Context, subject: String, text: String) {
     context.startActivity(Intent.createChooser(intent, "チャット履歴を出力・共有"))
 }
 
+private fun formatBytes(bytes: Long): String {
+    return when {
+        bytes <= 0L -> ""
+        bytes < 1024L -> "${bytes}B"
+        bytes < 1024L * 1024L -> "${bytes / 1024L}KB"
+        else -> String.format(Locale.US, "%.1fMB", bytes / (1024.0 * 1024.0))
+    }
+}
+
+private fun loadThumbnailBitmap(path: String, maxPx: Int = 512): ImageBitmap? {
+    val file = File(path)
+    if (!file.exists()) return null
+    return runCatching {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, bounds)
+        var sample = 1
+        while (bounds.outWidth / sample > maxPx || bounds.outHeight / sample > maxPx) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        BitmapFactory.decodeFile(path, opts)?.asImageBitmap()
+    }.getOrNull()
+}
+
 @Composable
 fun MonolithScreen(
     viewModel: MonolithViewModel,
@@ -140,9 +175,26 @@ fun MonolithScreen(
     val context = LocalContext.current
     var draftText by remember { mutableStateOf("") }
     var editingMessage by remember { mutableStateOf<ChatMessage?>(null) }
+    var showAttachMenu by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
+
+    val imagePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.attachFromUri(uri, forceImage = true)
+        }
+    }
+
+    val filePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.attachFromUri(uri, forceImage = false)
+        }
+    }
 
     if (state.showSettingsScreen) {
         SettingsScreen(
@@ -204,7 +256,7 @@ fun MonolithScreen(
                     .navigationBarsPadding()
                     .imePadding()
             ) {
-                // Header
+                // Header (clean: Menu, Title, Share, New Chat, Quick Settings — no gear icon)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -255,9 +307,6 @@ fun MonolithScreen(
                     IconButton(onClick = { viewModel.setShowSetupDialog(true) }) {
                         Icon(Icons.Default.Tune, contentDescription = "クイック設定", tint = TextSecondary)
                     }
-                    IconButton(onClick = { viewModel.setShowSettingsScreen(true) }) {
-                        Icon(Icons.Default.Settings, contentDescription = "設定画面", tint = AccentSky)
-                    }
                 }
 
                 HorizontalDivider(color = BorderHair, thickness = 1.dp)
@@ -276,6 +325,9 @@ fun MonolithScreen(
                         ok = state.llmReady,
                         onClick = { viewModel.setShowSetupDialog(true) }
                     )
+                    if (state.supportsVision) {
+                        StatusBadge("VISION", true)
+                    }
                     StatusBadge("VAD", state.inventory?.isVadReady == true)
                     StatusBadge("STT", state.inventory?.isSttReady == true)
                     val ttsLabel = if (state.ttsEngineMode == TtsEngineMode.ANDROID) {
@@ -346,7 +398,7 @@ fun MonolithScreen(
                     }
 
                     androidx.compose.animation.AnimatedVisibility(
-                        visible = state.messages.isEmpty() && draftText.isEmpty(),
+                        visible = state.messages.isEmpty() && draftText.isEmpty() && state.pendingAttachment == null,
                         enter = fadeIn(),
                         exit = fadeOut(),
                         modifier = Modifier
@@ -388,6 +440,14 @@ fun MonolithScreen(
                     }
                 }
 
+                // Pending Attachment Preview Bar
+                state.pendingAttachment?.let { attachment ->
+                    AttachmentPreviewBar(
+                        attachment = attachment,
+                        onRemove = { viewModel.clearPendingAttachment() }
+                    )
+                }
+
                 HorizontalDivider(color = BorderHair, thickness = 1.dp)
 
                 // Bottom Input Bar
@@ -395,13 +455,13 @@ fun MonolithScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(SurfacePanel)
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                        .padding(horizontal = 10.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(46.dp)
+                            .size(42.dp)
                             .clip(CircleShape)
                             .background(if (state.isVoiceModeActive) AccentTeal else Color(0xFF1E293B))
                             .clickable {
@@ -416,8 +476,62 @@ fun MonolithScreen(
                         Icon(
                             imageVector = if (state.isVoiceModeActive) Icons.Default.Mic else Icons.Default.MicOff,
                             contentDescription = "音声モード切替",
-                            tint = if (state.isVoiceModeActive) ObsidianBg else TextPrimary
+                            tint = if (state.isVoiceModeActive) ObsidianBg else TextPrimary,
+                            modifier = Modifier.size(20.dp)
                         )
+                    }
+
+                    // Image & File Attachment Button
+                    Box {
+                        Box(
+                            modifier = Modifier
+                                .size(42.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (state.pendingAttachment != null) Color(0xFF1A2940) else Color(0xFF1E293B)
+                                )
+                                .border(
+                                    1.dp,
+                                    if (state.pendingAttachment != null) AccentSky.copy(alpha = 0.6f) else Color.Transparent,
+                                    CircleShape
+                                )
+                                .clickable { showAttachMenu = true },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.AttachFile,
+                                contentDescription = "画像・ファイルを添付",
+                                tint = if (state.pendingAttachment != null) AccentSky else TextPrimary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+
+                        DropdownMenu(
+                            expanded = showAttachMenu,
+                            onDismissRequest = { showAttachMenu = false },
+                            modifier = Modifier.background(SurfacePanel)
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("画像を選択", color = TextPrimary, fontSize = 13.sp) },
+                                leadingIcon = {
+                                    Icon(Icons.Default.Image, contentDescription = null, tint = AccentSky, modifier = Modifier.size(18.dp))
+                                },
+                                onClick = {
+                                    showAttachMenu = false
+                                    imagePickerLauncher.launch("image/*")
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("ファイルを選択（Drive対応）", color = TextPrimary, fontSize = 13.sp) },
+                                leadingIcon = {
+                                    Icon(Icons.Default.Description, contentDescription = null, tint = AccentTeal, modifier = Modifier.size(18.dp))
+                                },
+                                onClick = {
+                                    showAttachMenu = false
+                                    filePickerLauncher.launch(arrayOf("*/*"))
+                                }
+                            )
+                        }
                     }
 
                     OutlinedTextField(
@@ -437,13 +551,14 @@ fun MonolithScreen(
                         shape = RoundedCornerShape(12.dp)
                     )
 
+                    val canSend = state.llmReady && (draftText.isNotBlank() || state.pendingAttachment != null)
                     if (state.isGenerating) {
                         IconButton(onClick = { viewModel.stopGeneration() }) {
                             Icon(Icons.Default.Stop, contentDescription = "停止", tint = AccentDanger)
                         }
                     } else {
                         IconButton(
-                            enabled = state.llmReady && draftText.isNotBlank(),
+                            enabled = canSend,
                             onClick = {
                                 val toSend = draftText
                                 draftText = ""
@@ -453,7 +568,7 @@ fun MonolithScreen(
                             Icon(
                                 Icons.AutoMirrored.Filled.Send,
                                 contentDescription = "送信",
-                                tint = if (state.llmReady && draftText.isNotBlank()) AccentSky else TextSecondary
+                                tint = if (canSend) AccentSky else TextSecondary
                             )
                         }
                     }
@@ -490,6 +605,71 @@ fun MonolithScreen(
             },
             onDismiss = { editingMessage = null }
         )
+    }
+}
+
+@Composable
+private fun AttachmentPreviewBar(
+    attachment: PendingAttachment,
+    onRemove: () -> Unit
+) {
+    val thumb = remember(attachment.localPath, attachment.isImage) {
+        if (attachment.isImage) loadThumbnailBitmap(attachment.localPath, maxPx = 256) else null
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(Color(0xFF101928))
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        if (thumb != null) {
+            Image(
+                bitmap = thumb,
+                contentDescription = attachment.displayName,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .border(1.dp, AccentSky.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color(0xFF1A2940))
+                    .border(1.dp, AccentTeal.copy(alpha = 0.5f), RoundedCornerShape(8.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Default.Description, contentDescription = null, tint = AccentTeal, modifier = Modifier.size(22.dp))
+            }
+        }
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = attachment.displayName,
+                color = TextPrimary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            val meta = buildString {
+                append(if (attachment.isImage) "画像" else if (attachment.textPreview != null) "テキスト読込済" else "ファイル")
+                val sizeStr = formatBytes(attachment.sizeBytes)
+                if (sizeStr.isNotEmpty()) append(" · $sizeStr")
+            }
+            Text(
+                text = meta,
+                color = AccentSky,
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace
+            )
+        }
+        IconButton(onClick = onRemove, modifier = Modifier.size(28.dp)) {
+            Icon(Icons.Default.Close, contentDescription = "添付を解除", tint = TextSecondary, modifier = Modifier.size(18.dp))
+        }
     }
 }
 
@@ -633,6 +813,14 @@ private fun ChatBubble(
     var showUserMenu by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
+    val attachedImageBitmap = remember(message.attachmentPath, message.isImageAttachment) {
+        if (message.isImageAttachment && !message.attachmentPath.isNullOrBlank()) {
+            loadThumbnailBitmap(message.attachmentPath, maxPx = 640)
+        } else {
+            null
+        }
+    }
+
     Column(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = if (isUser) Alignment.End else Alignment.Start
@@ -683,6 +871,47 @@ private fun ChatBubble(
                                         copiedRecently = false
                                     }
                                 }
+                        )
+                    }
+                }
+
+                // Attachment display inside chat bubble
+                if (message.attachmentName != null) {
+                    Spacer(Modifier.height(6.dp))
+                    if (attachedImageBitmap != null) {
+                        Image(
+                            bitmap = attachedImageBitmap,
+                            contentDescription = message.attachmentName,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 220.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .border(1.dp, BorderHair, RoundedCornerShape(8.dp))
+                        )
+                        Spacer(Modifier.height(4.dp))
+                    }
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(Color(0xFF0E1726))
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (message.isImageAttachment) Icons.Default.Image else Icons.Default.Description,
+                            contentDescription = null,
+                            tint = if (message.isImageAttachment) AccentSky else AccentTeal,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = message.attachmentName,
+                            color = TextSecondary,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }

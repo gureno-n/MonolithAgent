@@ -13,7 +13,7 @@ import java.util.UUID
 /**
  * Persists chat sessions as JSON files under <app filesDir>/sessions/.
  * Uses nullable DTOs during deserialization so older session files remain
- * forward-compatible whenever new fields (e.g. toolLogs) are added.
+ * forward-compatible whenever new fields (e.g. toolLogs, attachments) are added.
  */
 class SessionRepository(appContext: Context) {
 
@@ -37,7 +37,10 @@ class SessionRepository(appContext: Context) {
         val thought: String? = null,
         val toolLogs: List<String>? = null,
         val mode: InteractionMode? = null,
-        val timestampMs: Long? = null
+        val timestampMs: Long? = null,
+        val attachmentName: String? = null,
+        val attachmentPath: String? = null,
+        val isImageAttachment: Boolean? = null
     )
 
     @Synchronized
@@ -58,7 +61,10 @@ class SessionRepository(appContext: Context) {
                         toolLogs = m.toolLogs.orEmpty(),
                         mode = m.mode ?: InteractionMode.TEXT,
                         isStreaming = false,
-                        timestampMs = m.timestampMs ?: now
+                        timestampMs = m.timestampMs ?: now,
+                        attachmentName = m.attachmentName,
+                        attachmentPath = m.attachmentPath,
+                        isImageAttachment = m.isImageAttachment ?: false
                     )
                 }
                 ChatSession(
@@ -90,7 +96,10 @@ class SessionRepository(appContext: Context) {
                     thought = m.thought,
                     toolLogs = m.toolLogs,
                     mode = m.mode,
-                    timestampMs = m.timestampMs
+                    timestampMs = m.timestampMs,
+                    attachmentName = m.attachmentName,
+                    attachmentPath = m.attachmentPath,
+                    isImageAttachment = m.isImageAttachment
                 )
             }
         )
