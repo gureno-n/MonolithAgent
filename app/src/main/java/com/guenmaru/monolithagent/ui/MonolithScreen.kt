@@ -329,23 +329,6 @@ private fun MonolithScreenContent(
                         isCompacting = state.isCompacting,
                         onClick = { showContextDialog = true }
                     )
-                    IconButton(
-                        enabled = state.messages.isNotEmpty(),
-                        onClick = {
-                            val (md, savedPath) = viewModel.exportActiveSessionToFile()
-                            Toast.makeText(context, savedPath, Toast.LENGTH_SHORT).show()
-                            shareText(context, "MonolithAgent Log: ${state.activeSessionTitle}", md)
-                        }
-                    ) {
-                        Icon(
-                            Icons.Default.Share,
-                            contentDescription = "共有",
-                            tint = if (state.messages.isNotEmpty()) colors.textSecondary else colors.border
-                        )
-                    }
-                    IconButton(onClick = { viewModel.createNewSession() }) {
-                        Icon(Icons.Default.Add, contentDescription = "新規", tint = colors.textSecondary)
-                    }
                     IconButton(onClick = { viewModel.setShowSetupDialog(true) }) {
                         Icon(Icons.Default.Tune, contentDescription = "クイック", tint = colors.textSecondary)
                     }
@@ -612,6 +595,17 @@ private fun MonolithScreenContent(
             ttsEngineMode = state.ttsEngineMode,
             ttsSpeakerId = state.ttsSpeakerId,
             hasAllFilesAccess = hasAllFilesAccess,
+            canShare = state.messages.isNotEmpty(),
+            onNewSession = {
+                viewModel.createNewSession()
+                viewModel.setShowSetupDialog(false)
+            },
+            onShareSession = {
+                val (md, savedPath) = viewModel.exportActiveSessionToFile()
+                Toast.makeText(context, savedPath, Toast.LENGTH_SHORT).show()
+                shareText(context, "MonolithAgent Log: ${state.activeSessionTitle}", md)
+                viewModel.setShowSetupDialog(false)
+            },
             onSelectContextTokens = { viewModel.setMaxContextTokens(it) },
             onSelectTtsEngineMode = { viewModel.setTtsEngineMode(it) },
             onSelectSpeakerId = { viewModel.setTtsSpeakerId(it) },
@@ -1116,6 +1110,9 @@ private fun QuickSetupDialog(
     ttsEngineMode: TtsEngineMode,
     ttsSpeakerId: Int,
     hasAllFilesAccess: Boolean,
+    canShare: Boolean,
+    onNewSession: () -> Unit,
+    onShareSession: () -> Unit,
     onSelectContextTokens: (Int) -> Unit,
     onSelectTtsEngineMode: (TtsEngineMode) -> Unit,
     onSelectSpeakerId: (Int) -> Unit,
@@ -1146,6 +1143,46 @@ private fun QuickSetupDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                // Quick Actions: New Chat & Share
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = onNewSession,
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.chipSelectedBg,
+                            contentColor = colors.accentPrimary
+                        ),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("新規", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    OutlinedButton(
+                        enabled = canShare,
+                        onClick = onShareSession,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.Share,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp),
+                            tint = if (canShare) colors.textPrimary else colors.border
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            "共有",
+                            color = if (canShare) colors.textPrimary else colors.border,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+
                 // Context Window Selector
                 Column(
                     modifier = Modifier
