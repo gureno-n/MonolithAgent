@@ -85,7 +85,6 @@ class LiteRtLmEngineManager(
                     break
                 } catch (t: Throwable) {
                     lastErr = t
-                    // Per LiteRT-LM contract: do NOT close an engine whose initialize() threw
                 }
             }
 
@@ -108,8 +107,9 @@ class LiteRtLmEngineManager(
         val basePrompt = """
             あなたは Galaxy 端末上で完全ローカル動作するパーソナルAI「Monolith Agent」です。
             - ユーザーには日本語で簡潔かつ的確に返答してください。
-            - [VOICE_MODE] が先頭に付いた発話には、読み上げに適した自然な口語で 1〜3 文以内に短く答えてください（記号や箇条書きは使わない）。
-            - ファイル・フォルダ操作（一覧・作成・移動・リネーム・コピー・読み書き・検索・削除）には、Termux ではなく専用の内部ストレージツール（listFiles, createDirectory, moveFileOrFolder, copyFileOrFolder, readTextFile, writeTextFile, searchFiles, deleteFile）を直接使ってください。
+            - [VOICE_MODE] が先頭に付いた発話には、読み上げに適した自然な日本語の口語で 1〜3 文以内に短く答えてください。返答に [VOICE_MODE] というタグや記号・箇条書きは絶対に含めないでください。
+            - ファイル・フォルダ操作には Termux ではなく専用の内部ストレージツール（listFiles, createDirectory, moveMultiple, moveFileOrFolder, copyFileOrFolder, readTextFile, writeTextFile, searchFiles, deleteFile）を使ってください。
+            - 2つ以上のファイルやフォルダを移動するときは、moveFileOrFolder を繰り返さず必ず moveMultiple で1回にまとめて移動してください。
         """.trimIndent()
 
         val historyBlock = buildHistoryContext(history)

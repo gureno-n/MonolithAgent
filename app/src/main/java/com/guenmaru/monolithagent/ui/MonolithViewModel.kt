@@ -36,6 +36,7 @@ data class MonolithUiState(
     val llmReady: Boolean = false,
     val llmBackend: String = "NONE",
     val maxContextTokens: Int = 4096,
+    val ttsSpeakerId: Int = SherpaVoiceEngine.DEFAULT_JP_SPEAKER_ID,
     val voiceReady: Boolean = false,
     val statusBanner: String = "モデルをスキャン中...",
     val sessions: List<ChatSession> = emptyList(),
@@ -53,9 +54,11 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
 
     private val prefs = application.getSharedPreferences("monolith_prefs", Context.MODE_PRIVATE)
     private val sessionRepo = SessionRepository(application)
+    private val initialSpeakerId = prefs.getInt(KEY_TTS_SPEAKER_ID, SherpaVoiceEngine.DEFAULT_JP_SPEAKER_ID)
     private val _uiState = MutableStateFlow(
         MonolithUiState(
-            maxContextTokens = prefs.getInt(KEY_MAX_TOKENS, 4096)
+            maxContextTokens = prefs.getInt(KEY_MAX_TOKENS, 4096),
+            ttsSpeakerId = initialSpeakerId
         )
     )
     val uiState: StateFlow<MonolithUiState> = _uiState.asStateFlow()
@@ -93,7 +96,9 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         onUtteranceTranscribed = { transcript ->
             sendUserMessage(transcript, InteractionMode.VOICE)
         }
-    )
+    ).apply {
+        ttsSpeakerId = initialSpeakerId
+    }
 
     private var activeGenJob: Job? = null
 
@@ -121,6 +126,12 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         prefs.edit().putInt(KEY_MAX_TOKENS, tokens).apply()
         _uiState.update { it.copy(maxContextTokens = tokens) }
         refreshAndInitializeModels()
+    }
+
+    fun setTtsSpeakerId(speakerId: Int) {
+        prefs.edit().putInt(KEY_TTS_SPEAKER_ID, speakerId).apply()
+        voiceController.ttsSpeakerId = speakerId
+        _uiState.update { it.copy(ttsSpeakerId = speakerId, statusBanner = "TTS話者を切替 (sid=$speakerId)") }
     }
 
     fun refreshAndInitializeModels() {
@@ -161,8 +172,8 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             val voiceOk = llmOk && voiceEngine.isVadReady && voiceEngine.isSttReady && voiceEngine.isTtsReady
             if (banner.isEmpty()) {
                 banner = when {
-                    voiceOk -> "準備完了 — 完全ローカル稼働"
-                    llmOk -> "準備完了 — テキスト対話のみ"
+                    voiceOk -> ""
+                    llmOk -> ""
                     else -> "モデルを配置してください"
                 }
             }
@@ -269,7 +280,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         sb.appendLine("- Title: ${state.activeSessionTitle}")
         sb.appendLine("- Session ID: ${state.activeSessionId}")
         sb.appendLine("- Exported: ${fmt.format(Date())}")
-        sb.appendLine("- Backend: ${state.llmBackend} / Context: ${state.maxContextTokens} tokens")
+        sb.appendLine("- Backend: ${state.llmBackend} / Context: ${state.maxContextTokens} tokens / TTS sid: ${state.ttsSpeakerId}")
         sb.appendLine()
         for (msg in state.messages) {
             val roleLabel = when (msg.role) {
@@ -382,7 +393,8 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 },
                 onTextDelta = { delta ->
                     updateAssistantMessage(assistantMsg.id) { msg ->
-                        msg.copy(text = msg.text + delta)
+                        val combined = (msg.text + delta).replace(Regex("^\\[VOICE_MODE\\]\\s*"), "")
+                        msg.copy(text = combined)
                     }
                     if (voiceEpoch >= 0) {
                         for (clause in chunker.append(delta)) {
@@ -406,7 +418,10 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 }
             }.onSuccess {
                 updateAssistantMessage(assistantMsg.id) { msg ->
-                    msg.copy(isStreaming = false)
+                    msg.copy(
+                        text = msg.text.replace(Regex("^\\[VOICE_MODE\\]\\s*"), "").trim(),
+                        isStreaming = false
+                    )
                 }
             }
 
@@ -506,5 +521,6 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
 
     companion object {
         private const val KEY_MAX_TOKENS = "max_context_tokens"
+        private const val KEY_TTS_SPEAKER_ID = "tts_speaker_id"
     }
 }

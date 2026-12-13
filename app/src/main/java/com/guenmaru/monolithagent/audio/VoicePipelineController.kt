@@ -8,12 +8,14 @@ import android.media.AudioTrack
 import android.media.MediaRecorder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
 
 enum class VoiceState {
     IDLE,
@@ -26,7 +28,7 @@ enum class VoiceState {
 /**
  * Full-duplex voice pipeline:
  *   AudioRecord (16 kHz PCM16, VOICE_COMMUNICATION for hardware AEC)
- *   -> Silero VAD -> SenseVoiceSmall STT -> LLM -> SentenceChunker -> sherpa-onnx TTS -> AudioTrack
+ *   -> Silero VAD -> SenseVoiceSmall STT -> LLM -> SentenceChunker -> sherpa-onnx TTS -> AudioTrack (USAGE_MEDIA)
  * While TTS is playing or LLM is streaming, VAD remains active for instant Barge-in cancellation.
  */
 class VoicePipelineController(
@@ -47,8 +49,10 @@ class VoicePipelineController(
     @Volatile
     private var audioTrack: AudioTrack? = null
 
-    var ttsSpeakerId: Int = 0
-    var ttsSpeed: Float = 1.05f
+    @Volatile
+    var ttsSpeakerId: Int = SherpaVoiceEngine.DEFAULT_JP_SPEAKER_ID
+    @Volatile
+    var ttsSpeed: Float = 1.02f
 
     @SuppressLint("MissingPermission")
     fun start(): Boolean {
@@ -89,13 +93,13 @@ class VoicePipelineController(
 
     fun enqueueSpeechClause(epoch: Int, clause: String) {
         if (!running.get() || epoch != activeGenerationEpoch.get()) return
-        if (clause.isBlank()) return
-        ttsChannel?.trySend(epoch to clause)
+        val cleaned = clause.replace(Regex("^\\[VOICE_MODE\\]\\s*"), "").trim()
+        if (cleaned.isBlank()) return
+        ttsChannel?.trySend(epoch to cleaned)
     }
 
     fun markGenerationFinished(epoch: Int) {
         if (epoch == activeGenerationEpoch.get() && running.get()) {
-            // If nothing is queued/playing, return to LISTENING
             if (audioTrack?.playState != AudioTrack.PLAYSTATE_PLAYING) {
                 speakingOrGenerating.set(false)
                 onStateChanged(VoiceState.LISTENING)
@@ -106,12 +110,10 @@ class VoicePipelineController(
     fun interruptOutput() {
         activeGenerationEpoch.incrementAndGet()
         speakingOrGenerating.set(false)
-        // Drain pending TTS clauses
         val ch = ttsChannel
         if (ch != null) {
             while (ch.tryReceive().isSuccess) { /* discard */ }
         }
-        // Immediately stop and flush AudioTrack
         audioTrack?.let { track ->
             runCatching {
                 if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
@@ -132,7 +134,6 @@ class VoicePipelineController(
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(windowSamples * 4)
 
-        // VOICE_COMMUNICATION enables hardware acoustic echo cancellation (AEC) on Galaxy S26 Ultra
         val recorder = AudioRecord(
             MediaRecorder.AudioSource.VOICE_COMMUNICATION,
             sampleRate,
@@ -164,7 +165,6 @@ class VoicePipelineController(
                 val frame = if (read == windowSamples) floatBuffer else floatBuffer.copyOf(read)
                 vad.acceptWaveform(frame)
 
-                // Barge-in detection: require ~160 ms (5 frames) of continuous speech while speaking/generating
                 if (vad.isSpeechDetected()) {
                     consecutiveSpeechFrames++
                     if (speakingOrGenerating.get() && consecutiveSpeechFrames >= 5) {
@@ -179,7 +179,7 @@ class VoicePipelineController(
                 while (!vad.empty()) {
                     val segment = vad.front()
                     vad.pop()
-                    if (segment.samples.size >= sampleRate / 4) { // >= 250 ms
+                    if (segment.samples.size >= sampleRate / 4) {
                         onStateChanged(VoiceState.TRANSCRIBING)
                         val transcript = voiceEngine.transcribe(segment.samples)
                         if (transcript.isNotBlank()) {
@@ -196,6 +196,7 @@ class VoicePipelineController(
         }
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     private suspend fun runTtsPlaybackLoop(channel: Channel<Pair<Int, String>>) {
         val sampleRate = voiceEngine.ttsSampleRate
         val minBuf = AudioTrack.getMinBufferSize(
@@ -204,10 +205,11 @@ class VoicePipelineController(
             AudioFormat.ENCODING_PCM_FLOAT
         ).coerceAtLeast(sampleRate / 5 * 4)
 
+        // Use USAGE_MEDIA so audio routes to main loudspeaker at full media volume (not earpiece)
         val track = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build()
             )
@@ -222,6 +224,7 @@ class VoicePipelineController(
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
 
+        track.setVolume(AudioTrack.getMaxVolume())
         audioTrack = track
         try {
             for ((epoch, clause) in channel) {
@@ -235,8 +238,7 @@ class VoicePipelineController(
                     track.play()
                 }
 
-                // Write in small chunks so Barge-in cancels within ~40 ms
-                val samples = generated.samples
+                val samples = normalizeLoudness(generated.samples)
                 val chunkSize = (sampleRate / 25).coerceAtLeast(512)
                 var offset = 0
                 while (offset < samples.size && running.get() && epoch == activeGenerationEpoch.get()) {
@@ -254,6 +256,21 @@ class VoicePipelineController(
             runCatching { track.stop() }
             runCatching { track.release() }
             audioTrack = null
+        }
+    }
+
+    private fun normalizeLoudness(input: FloatArray): FloatArray {
+        if (input.isEmpty()) return input
+        var peak = 0f
+        for (s in input) {
+            val a = abs(s)
+            if (a > peak) peak = a
+        }
+        if (peak < 1e-4f) return input
+        val gain = (0.90f / peak).coerceIn(1.0f, 2.2f)
+        if (gain <= 1.02f) return input
+        return FloatArray(input.size) { i ->
+            (input[i] * gain).coerceIn(-0.98f, 0.98f)
         }
     }
 }

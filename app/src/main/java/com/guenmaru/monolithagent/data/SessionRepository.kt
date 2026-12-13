@@ -3,11 +3,17 @@ package com.guenmaru.monolithagent.data
 import android.content.Context
 import com.google.gson.Gson
 import com.google.gson.GsonBuilder
+import com.guenmaru.monolithagent.model.ChatMessage
 import com.guenmaru.monolithagent.model.ChatSession
+import com.guenmaru.monolithagent.model.InteractionMode
+import com.guenmaru.monolithagent.model.MessageRole
 import java.io.File
+import java.util.UUID
 
 /**
  * Persists chat sessions as JSON files under <app filesDir>/sessions/.
+ * Uses nullable DTOs during deserialization so older session files remain
+ * forward-compatible whenever new fields (e.g. toolLogs) are added.
  */
 class SessionRepository(appContext: Context) {
 
@@ -16,15 +22,51 @@ class SessionRepository(appContext: Context) {
     }
     private val gson: Gson = GsonBuilder().create()
 
+    private data class StoredSessionDto(
+        val id: String? = null,
+        val title: String? = null,
+        val createdAtMs: Long? = null,
+        val updatedAtMs: Long? = null,
+        val messages: List<StoredMessageDto>? = null
+    )
+
+    private data class StoredMessageDto(
+        val id: String? = null,
+        val role: MessageRole? = null,
+        val text: String? = null,
+        val thought: String? = null,
+        val toolLogs: List<String>? = null,
+        val mode: InteractionMode? = null,
+        val timestampMs: Long? = null
+    )
+
     @Synchronized
     fun loadAll(): List<ChatSession> {
         val files = sessionsDir.listFiles { f -> f.isFile && f.name.endsWith(".json") }
             ?: return emptyList()
+        val now = System.currentTimeMillis()
         return files.mapNotNull { file ->
             runCatching {
-                val parsed = gson.fromJson(file.readText(), ChatSession::class.java)
-                parsed?.copy(
-                    messages = parsed.messages.map { it.copy(isStreaming = false) }
+                val dto = gson.fromJson(file.readText(), StoredSessionDto::class.java)
+                    ?: return@runCatching null
+                val msgs = dto.messages.orEmpty().map { m ->
+                    ChatMessage(
+                        id = m.id ?: UUID.randomUUID().toString(),
+                        role = m.role ?: MessageRole.ASSISTANT,
+                        text = m.text.orEmpty(),
+                        thought = m.thought.orEmpty(),
+                        toolLogs = m.toolLogs.orEmpty(),
+                        mode = m.mode ?: InteractionMode.TEXT,
+                        isStreaming = false,
+                        timestampMs = m.timestampMs ?: now
+                    )
+                }
+                ChatSession(
+                    id = dto.id ?: file.nameWithoutExtension,
+                    title = dto.title?.ifBlank { "チャット履歴" } ?: "チャット履歴",
+                    createdAtMs = dto.createdAtMs ?: file.lastModified(),
+                    updatedAtMs = dto.updatedAtMs ?: file.lastModified(),
+                    messages = msgs
                 )
             }.getOrNull()
         }.sortedByDescending { it.updatedAtMs }
@@ -35,13 +77,28 @@ class SessionRepository(appContext: Context) {
         val safeId = session.id.replace(Regex("[^a-zA-Z0-9_-]"), "_")
         val target = File(sessionsDir, "$safeId.json")
         val tmp = File(sessionsDir, "$safeId.json.tmp")
-        val cleanSession = session.copy(
-            messages = session.messages.map { it.copy(isStreaming = false) }
+        val dto = StoredSessionDto(
+            id = session.id,
+            title = session.title,
+            createdAtMs = session.createdAtMs,
+            updatedAtMs = session.updatedAtMs,
+            messages = session.messages.map { m ->
+                StoredMessageDto(
+                    id = m.id,
+                    role = m.role,
+                    text = m.text,
+                    thought = m.thought,
+                    toolLogs = m.toolLogs,
+                    mode = m.mode,
+                    timestampMs = m.timestampMs
+                )
+            }
         )
+        val json = gson.toJson(dto)
         runCatching {
-            tmp.writeText(gson.toJson(cleanSession))
+            tmp.writeText(json)
             if (!tmp.renameTo(target)) {
-                target.writeText(gson.toJson(cleanSession))
+                target.writeText(json)
                 tmp.delete()
             }
         }

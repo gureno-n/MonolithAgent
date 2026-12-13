@@ -79,6 +79,7 @@ class SherpaVoiceEngine {
         }
 
         // 3. Kokoro multi-lang OR VITS Offline TTS
+        // NOTE: For Japanese Kokoro (lang="ja"), omit lexicon-us-en.txt so espeak-ng Japanese frontend is used cleanly.
         if (inventory.isTtsReady) {
             val ttsModelConfig = when (inventory.ttsBackend) {
                 TtsBackendKind.KOKORO -> OfflineTtsModelConfig(
@@ -87,7 +88,7 @@ class SherpaVoiceEngine {
                         voices = inventory.ttsVoicesFile!!.absolutePath,
                         tokens = inventory.ttsTokensFile!!.absolutePath,
                         dataDir = inventory.ttsDataDir!!.absolutePath,
-                        lexicon = inventory.ttsLexiconFile?.absolutePath ?: "",
+                        lexicon = "",
                         lang = "ja",
                         lengthScale = 1.0f
                     ),
@@ -131,10 +132,16 @@ class SherpaVoiceEngine {
         }
     }
 
-    fun synthesize(text: String, speakerId: Int = 0, speed: Float = 1.05f): GeneratedAudio? {
+    /**
+     * Synthesizes speech. Default speakerId = 37 (jf_alpha, Japanese female in kokoro-multi-lang-v1_0).
+     * Japanese speakers in kokoro-multi-lang-v1_0:
+     *   37: jf_alpha, 38: jf_gongitsune, 39: jf_nezumi, 40: jf_tebukuro, 41: jm_kumo
+     */
+    fun synthesize(text: String, speakerId: Int = DEFAULT_JP_SPEAKER_ID, speed: Float = 1.02f): GeneratedAudio? {
         val engine = tts ?: return null
-        if (text.isBlank()) return null
-        return engine.generate(text = text, sid = speakerId, speed = speed)
+        val cleaned = text.replace(Regex("^\\[VOICE_MODE\\]\\s*"), "").trim()
+        if (cleaned.isBlank()) return null
+        return engine.generate(text = cleaned, sid = speakerId, speed = speed)
     }
 
     @Synchronized
@@ -145,5 +152,9 @@ class SherpaVoiceEngine {
         recognizer = null
         runCatching { tts?.release() }
         tts = null
+    }
+
+    companion object {
+        const val DEFAULT_JP_SPEAKER_ID = 37 // jf_alpha in kokoro-multi-lang-v1_0
     }
 }

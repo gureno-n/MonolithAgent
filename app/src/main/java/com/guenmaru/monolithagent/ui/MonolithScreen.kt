@@ -5,6 +5,12 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.widget.Toast
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Image
+import androidx.compose.ui.res.painterResource
+import com.guenmaru.monolithagent.R
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -30,6 +36,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
@@ -189,13 +196,15 @@ fun MonolithScreen(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        Text(
-                            text = state.statusBanner,
-                            color = if (state.llmReady) AccentTeal else AccentWarn,
-                            fontSize = 11.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        if (state.statusBanner.isNotBlank()) {
+                            Text(
+                                text = state.statusBanner,
+                                color = if (state.llmReady) AccentTeal else AccentWarn,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                     IconButton(
                         enabled = state.messages.isNotEmpty(),
@@ -237,7 +246,11 @@ fun MonolithScreen(
                     )
                     StatusBadge("VAD", state.inventory?.isVadReady == true)
                     StatusBadge("STT", state.inventory?.isSttReady == true)
-                    StatusBadge("TTS:${state.inventory?.ttsBackend?.name ?: "NONE"}", state.inventory?.isTtsReady == true)
+                    StatusBadge(
+                        label = "TTS:${state.inventory?.ttsBackend?.name ?: "NONE"}(#${state.ttsSpeakerId})",
+                        ok = state.inventory?.isTtsReady == true,
+                        onClick = { viewModel.setShowSetupDialog(true) }
+                    )
                     StatusBadge(
                         label = if (hasAllFilesAccess) "STORAGE:OK" else "STORAGE:OFF",
                         ok = hasAllFilesAccess,
@@ -263,45 +276,40 @@ fun MonolithScreen(
                     )
                 }
 
-                // Chat Timeline
-                LazyColumn(
-                    state = listState,
+                // Chat Timeline + New Chat Centered Logo
+                Box(
                     modifier = Modifier
                         .weight(1f)
-                        .fillMaxWidth(),
-                    contentPadding = PaddingValues(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                        .fillMaxWidth()
                 ) {
-                    if (state.messages.isEmpty()) {
-                        item {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(top = 48.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    Text(
-                                        text = "完全ローカル・単体完結エージェント",
-                                        color = TextPrimary,
-                                        fontWeight = FontWeight.SemiBold,
-                                        fontSize = 15.sp
-                                    )
-                                    Spacer(Modifier.height(6.dp))
-                                    Text(
-                                        text = "テキスト: Thinking ON + 内部ストレージ / Termux連携\n音声: Thinking OFF + 句読点ストリーミング + Barge-in",
-                                        color = TextSecondary,
-                                        fontSize = 12.sp,
-                                        lineHeight = 18.sp
-                                    )
-                                }
-                            }
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+
+                        items(state.messages, key = { it.id }) { msg ->
+                            ChatBubble(
+                                message = msg,
+                                onCopy = { label, content -> copyTextToClipboard(context, label, content) }
+                            )
                         }
                     }
-                    items(state.messages, key = { it.id }) { msg ->
-                        ChatBubble(
-                            message = msg,
-                            onCopy = { label, content -> copyTextToClipboard(context, label, content) }
+
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = state.messages.isEmpty() && draftText.isEmpty(),
+                        enter = fadeIn(),
+                        exit = fadeOut(),
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .fillMaxWidth()
+                    ) {
+                        Image(
+                            painter = painterResource(id = R.drawable.monolith_logo),
+                            contentDescription = "Monolith Agent Logo",
+                            contentScale = androidx.compose.ui.layout.ContentScale.FillWidth,
+                            modifier = Modifier.fillMaxWidth()
                         )
                     }
                 }
@@ -410,8 +418,10 @@ fun MonolithScreen(
         ModelSetupDialog(
             inventory = state.inventory,
             maxContextTokens = state.maxContextTokens,
+            ttsSpeakerId = state.ttsSpeakerId,
             hasAllFilesAccess = hasAllFilesAccess,
             onSelectContextTokens = { tokens -> viewModel.setMaxContextTokens(tokens) },
+            onSelectSpeakerId = { sid -> viewModel.setTtsSpeakerId(sid) },
             onRequestAllFilesAccess = onRequestAllFilesAccess,
             onRescan = { viewModel.refreshAndInitializeModels() },
             onDismiss = { viewModel.setShowSetupDialog(false) }
@@ -674,22 +684,34 @@ private fun ChatBubble(
 private fun ModelSetupDialog(
     inventory: ModelInventory?,
     maxContextTokens: Int,
+    ttsSpeakerId: Int,
     hasAllFilesAccess: Boolean,
     onSelectContextTokens: (Int) -> Unit,
+    onSelectSpeakerId: (Int) -> Unit,
     onRequestAllFilesAccess: () -> Unit,
     onRescan: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val contextChoices = listOf(4096 to "4K", 8192 to "8K", 16384 to "16K")
+    val jpSpeakers = listOf(
+        37 to "alpha(女)",
+        38 to "gon(女)",
+        39 to "nezumi(女)",
+        40 to "tebu(女)",
+        41 to "kumo(男)"
+    )
 
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = SurfacePanel,
         titleContentColor = TextPrimary,
         textContentColor = TextSecondary,
-        title = { Text("モデル・コンテキスト設定", fontWeight = FontWeight.Bold) },
+        title = { Text("モデル・音声・コンテキスト設定", fontWeight = FontWeight.Bold) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 // Context Window Selector
                 Column(
                     modifier = Modifier
@@ -740,10 +762,57 @@ private fun ModelSetupDialog(
                         }
                     }
                     Text(
-                        text = "選択すると自動でLLMを再初期化します（8K推奨・16Kは長文向け）。",
+                        text = "選択すると自動でLLMを再初期化します（8K推奨）。",
                         color = TextSecondary,
                         fontSize = 10.sp
                     )
+                }
+
+                // Kokoro Japanese Speaker Selector
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xFF101928))
+                        .border(1.dp, BorderHair, RoundedCornerShape(8.dp))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "Kokoro 日本語話者 (sid)",
+                        color = TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        for ((sid, label) in jpSpeakers) {
+                            val selected = ttsSpeakerId == sid
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (selected) Color(0xFF0F242A) else ObsidianBg)
+                                    .border(
+                                        1.dp,
+                                        if (selected) AccentTeal else BorderHair,
+                                        RoundedCornerShape(6.dp)
+                                    )
+                                    .clickable { onSelectSpeakerId(sid) }
+                                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    text = label,
+                                    color = if (selected) AccentTeal else TextSecondary,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            }
+                        }
+                    }
                 }
 
                 // Storage permission section
