@@ -12,7 +12,10 @@ import android.os.Looper
 import com.google.ai.edge.litertlm.Tool
 import com.google.ai.edge.litertlm.ToolParam
 import com.google.ai.edge.litertlm.ToolSet
+import android.util.Xml
 import org.json.JSONArray
+import org.xmlpull.v1.XmlPullParser
+import java.io.StringReader
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
@@ -39,6 +42,7 @@ object MonolithToolRegistry {
         val core = MonolithToolCore(appContext, onToolLog)
         val result = mutableListOf<ToolSet>()
         if ("webSearch" in enabledToolIds) result += WebSearchTool(core)
+        if ("fetchWebPage" in enabledToolIds) result += FetchWebPageTool(core)
         if ("listFiles" in enabledToolIds) result += ListFilesTool(core)
         if ("createDirectory" in enabledToolIds) result += CreateDirectoryTool(core)
         if ("moveFileOrFolder" in enabledToolIds) result += MoveFileTool(core)
@@ -57,11 +61,19 @@ object MonolithToolRegistry {
 }
 
 class WebSearchTool(private val core: MonolithToolCore) : ToolSet {
-    @Tool(description = "Search the web for up-to-date information, news, facts, or documentation. Returns top titles, URLs, and snippets.")
+    @Tool(description = "Search the web and latest news (Google News RSS + DuckDuckGo). Returns concrete dated headlines, sources, URLs, and snippets.")
     fun webSearch(
-        @ToolParam(description = "Search query in Japanese or English.") query: String,
+        @ToolParam(description = "Concise search keywords (avoid filler words like まとめ).") query: String,
         @ToolParam(description = "Maximum number of results to return (1 to 8, default 5).") maxResults: Int
     ): Map<String, Any> = core.webSearch(query, maxResults)
+}
+
+class FetchWebPageTool(private val core: MonolithToolCore) : ToolSet {
+    @Tool(description = "Fetch and extract readable plain text from an https:// web page URL.")
+    fun fetchWebPage(
+        @ToolParam(description = "Full https:// URL to read.") url: String,
+        @ToolParam(description = "Maximum characters to return (default 4000, max 10000).") maxChars: Int
+    ): Map<String, Any> = core.fetchWebPage(url, maxChars)
 }
 
 class ListFilesTool(private val core: MonolithToolCore) : ToolSet {
@@ -201,25 +213,155 @@ class MonolithToolCore(
         return File(storageRoot, trimmed.removePrefix("./").removePrefix("/")).canonicalFile
     }
 
-    // ---- Web Search (DuckDuckGo HTML + Wikipedia JP fallback) ----
+    // ---- Web Search (Google News RSS for news/fresh queries + DuckDuckGo + Wikipedia JP) ----
     fun webSearch(query: String, maxResults: Int): Map<String, Any> {
         val q = query.trim()
         if (q.isEmpty()) return mapOf("status" to "error", "message" to "Empty query")
         val limit = maxResults.coerceIn(1, 8)
+        val lower = q.lowercase(Locale.US)
+        val wantsFreshNews = listOf("ニュース", "最新", "速報", "今日", "今週", "動向", "news", "latest", "today", "recent")
+            .any { lower.contains(it) }
+
         return try {
-            val ddgResults = searchDuckDuckGo(q, limit)
+            if (wantsFreshNews) {
+                val newsQuery = q
+                    .replace(Regex("(まとめ|一覧|教えて|について|に関する)"), " ")
+                    .replace(Regex("\\s+"), " ")
+                    .trim()
+                    .ifBlank { q }
+                val newsResults = searchGoogleNewsRss(newsQuery, limit)
+                if (newsResults.isNotEmpty()) {
+                    onToolLog("webSearch($q) -> News (${newsResults.size} hits)")
+                    return mapOf(
+                        "status" to "ok",
+                        "source" to "google_news_rss",
+                        "query" to newsQuery,
+                        "note" to "具体的な記事タイトル・日付・媒体名を挙げて箇条書きで要約してください。",
+                        "results" to newsResults
+                    )
+                }
+            }
+
+            val ddgResults = searchDuckDuckGo(q, limit, freshOnly = wantsFreshNews)
             if (ddgResults.isNotEmpty()) {
-                onToolLog("webSearch($q) -> OK (${ddgResults.size} hits)")
-                mapOf("status" to "ok", "source" to "duckduckgo", "query" to q, "results" to ddgResults)
+                onToolLog("webSearch($q) -> Web (${ddgResults.size} hits)")
+                mapOf(
+                    "status" to "ok",
+                    "source" to "duckduckgo",
+                    "query" to q,
+                    "note" to "検索結果の具体的なタイトルと内容をもとに回答してください。",
+                    "results" to ddgResults
+                )
             } else {
-                val wikiResults = searchWikipedia(q, limit)
-                onToolLog("webSearch($q) -> OK (${wikiResults.size} wiki hits)")
-                mapOf("status" to "ok", "source" to "wikipedia", "query" to q, "results" to wikiResults)
+                val newsFallback = searchGoogleNewsRss(q, limit)
+                if (newsFallback.isNotEmpty()) {
+                    onToolLog("webSearch($q) -> News (${newsFallback.size} hits)")
+                    mapOf("status" to "ok", "source" to "google_news_rss", "query" to q, "results" to newsFallback)
+                } else {
+                    val wikiResults = searchWikipedia(q, limit)
+                    onToolLog("webSearch($q) -> Wiki (${wikiResults.size} hits)")
+                    mapOf("status" to "ok", "source" to "wikipedia", "query" to q, "results" to wikiResults)
+                }
             }
         } catch (t: Throwable) {
             onToolLog("webSearch($q) -> ERR: ${t.message}")
             mapOf("status" to "error", "message" to (t.message ?: "web search failed"))
         }
+    }
+
+    fun fetchWebPage(url: String, maxChars: Int): Map<String, Any> {
+        val target = url.trim()
+        if (!target.startsWith("http://") && !target.startsWith("https://")) {
+            return mapOf("status" to "error", "message" to "URL must start with http:// or https://")
+        }
+        val cap = maxChars.coerceIn(500, 10000)
+        return try {
+            val html = fetchHttpText(target)
+            if (html.isBlank()) {
+                onToolLog("fetchWebPage -> empty")
+                return mapOf("status" to "error", "message" to "Empty response")
+            }
+            val cleaned = html
+                .replace(Regex("<script[^>]*>.*?</script>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)), " ")
+                .replace(Regex("<style[^>]*>.*?</style>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)), " ")
+                .replace(Regex("<noscript[^>]*>.*?</noscript>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)), " ")
+                .replace(Regex("<[^>]+>"), " ")
+            val text = unescapeHtml(cleaned).replace(Regex("\\s+"), " ").trim()
+            val snippet = text.take(cap)
+            onToolLog("fetchWebPage -> OK (${snippet.length} chars)")
+            mapOf(
+                "status" to "ok",
+                "url" to target,
+                "truncated" to (text.length > cap),
+                "content" to snippet
+            )
+        } catch (t: Throwable) {
+            onToolLog("fetchWebPage -> ERR: ${t.message}")
+            mapOf("status" to "error", "message" to (t.message ?: "fetch failed"))
+        }
+    }
+
+    private fun searchGoogleNewsRss(query: String, limit: Int): List<Map<String, String>> {
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val xml = fetchHttpText("https://news.google.com/rss/search?q=$encoded&hl=ja&gl=JP&ceid=JP:ja")
+        if (xml.isBlank()) return emptyList()
+
+        val items = mutableListOf<Triple<Long, Map<String, String>, Int>>()
+        val rfcFmt = SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", Locale.US)
+        val outFmt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.JAPAN)
+
+        runCatching {
+            val parser = Xml.newPullParser()
+            parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
+            parser.setInput(StringReader(xml))
+
+            var eventType = parser.eventType
+            var inItem = false
+            var title = ""
+            var link = ""
+            var pubDate = ""
+            var source = ""
+            var idx = 0
+
+            while (eventType != XmlPullParser.END_DOCUMENT) {
+                when (eventType) {
+                    XmlPullParser.START_TAG -> {
+                        when (parser.name) {
+                            "item" -> {
+                                inItem = true
+                                title = ""; link = ""; pubDate = ""; source = ""
+                            }
+                            "title" -> if (inItem) title = parser.nextText().trim()
+                            "link" -> if (inItem) link = parser.nextText().trim()
+                            "pubDate" -> if (inItem) pubDate = parser.nextText().trim()
+                            "source" -> if (inItem) source = parser.nextText().trim()
+                        }
+                    }
+                    XmlPullParser.END_TAG -> {
+                        if (parser.name == "item" && inItem) {
+                            inItem = false
+                            if (title.isNotBlank()) {
+                                val parsedTime = runCatching { rfcFmt.parse(pubDate)?.time ?: 0L }.getOrDefault(0L)
+                                val displayDate = if (parsedTime > 0L) outFmt.format(Date(parsedTime)) else pubDate
+                                val entry = mapOf(
+                                    "title" to title,
+                                    "published" to displayDate,
+                                    "source" to source,
+                                    "url" to link
+                                )
+                                items += Triple(parsedTime, entry, idx++)
+                            }
+                        }
+                    }
+                }
+                eventType = parser.next()
+            }
+        }
+
+        return items
+            .sortedByDescending { it.first }
+            .take(limit)
+            .map { it.second }
     }
 
     private fun fetchHttpText(urlStr: String): String {
@@ -239,9 +381,10 @@ class MonolithToolCore(
         }
     }
 
-    private fun searchDuckDuckGo(query: String, limit: Int): List<Map<String, String>> {
+    private fun searchDuckDuckGo(query: String, limit: Int, freshOnly: Boolean = false): List<Map<String, String>> {
         val encoded = URLEncoder.encode(query, "UTF-8")
-        val html = fetchHttpText("https://html.duckduckgo.com/html/?q=$encoded&kl=jp-jp")
+        val freshParam = if (freshOnly) "&df=m" else ""
+        val html = fetchHttpText("https://html.duckduckgo.com/html/?q=$encoded&kl=jp-jp$freshParam")
         if (html.isBlank()) return emptyList()
 
         val linkRegex = Regex("""<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))

@@ -253,7 +253,7 @@ fun SettingsScreen(
                 }
 
                 // Memory Folder Path
-                SettingsSectionCard(title = "メモリ") {
+                SettingsSectionCard(title = "Memoryパス") {
                     val resolvedDir = remember(memoryPathDraft) {
                         val trimmed = memoryPathDraft.trim()
                         if (trimmed.startsWith("/")) File(trimmed)

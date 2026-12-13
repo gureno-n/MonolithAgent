@@ -26,7 +26,8 @@ object ToolCatalog {
     const val BASE_TOOLS_OVERHEAD_TOKENS = 45
 
     val all: List<ToolDescriptor> = listOf(
-        ToolDescriptor("webSearch", "Web検索", "ネット", "最新情報の検索", 110),
+        ToolDescriptor("webSearch", "Web検索", "ネット", "最新ニュース・Web検索", 110),
+        ToolDescriptor("fetchWebPage", "Web読込", "ネット", "URLの本文を取得", 90),
         ToolDescriptor("listFiles", "一覧", "ファイル", "ディレクトリ一覧", 85),
         ToolDescriptor("readTextFile", "読込", "ファイル", "テキスト読込", 105),
         ToolDescriptor("writeTextFile", "書込", "ファイル", "テキスト書込", 125),
