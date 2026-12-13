@@ -66,7 +66,8 @@ class LiteRtLmEngineManager(
         systemPrompt: String = AppSettingsRepository.DEFAULT_SYSTEM_PROMPT,
         enabledToolIds: Set<String> = ToolCatalog.defaultEnabledIds,
         memoryFolderPath: String = AppSettingsRepository.DEFAULT_MEMORY_FOLDER_PATH,
-        initialHistory: List<ChatMessage> = emptyList()
+        initialHistory: List<ChatMessage> = emptyList(),
+        compactedSummary: String = ""
     ): Result<String> = withContext(dispatcher) {
         runCatching {
             closeInternal()
@@ -127,14 +128,15 @@ class LiteRtLmEngineManager(
             activeSystemPrompt = systemPrompt.ifBlank { AppSettingsRepository.DEFAULT_SYSTEM_PROMPT }
             activeEnabledToolIds = enabledToolIds
             activeMemoryFolderPath = memoryFolderPath.trim().ifBlank { AppSettingsRepository.DEFAULT_MEMORY_FOLDER_PATH }
-            conversation = createUnifiedConversation(readyEngine, initialHistory)
+            conversation = createUnifiedConversation(readyEngine, initialHistory, compactedSummary)
             chosenLabel
         }
     }
 
     private fun createUnifiedConversation(
         readyEngine: Engine,
-        history: List<ChatMessage> = emptyList()
+        history: List<ChatMessage> = emptyList(),
+        compactedSummary: String = ""
     ): Conversation {
         val enabledToolSets = MonolithToolRegistry.buildEnabledTools(
             appContext = appContext,
@@ -146,12 +148,14 @@ class LiteRtLmEngineManager(
         val basePrompt = activeSystemPrompt.ifBlank { AppSettingsRepository.DEFAULT_SYSTEM_PROMPT }
         val memPathFull = if (activeMemoryFolderPath.startsWith("/")) activeMemoryFolderPath else "/storage/emulated/0/$activeMemoryFolderPath"
         val runtimeContext = "$basePrompt\n\n現在日時: $nowStr JST（最新情報の検索時はこの年・日付を基準にすること）\n共有メモリフォルダ: $memPathFull（記憶・STATUS.md・進捗の参照や編集はこのフォルダを基準に行うこと）"
+        val summaryBlock = if (compactedSummary.isNotBlank()) {
+            "\n\n【これまでの会話の圧縮要約】\n${compactedSummary.trim()}"
+        } else ""
         val historyBlock = buildHistoryContext(history)
-        val fullSystemPrompt = if (historyBlock.isBlank()) {
-            runtimeContext
-        } else {
-            "$runtimeContext\n\n以下はこのセッションのこれまでの会話履歴です。文脈を引き継いで応答してください。\n$historyBlock"
-        }
+        val recentBlock = if (historyBlock.isNotBlank()) {
+            "\n\n【直近の会話履歴】\n$historyBlock"
+        } else ""
+        val fullSystemPrompt = "$runtimeContext$summaryBlock$recentBlock"
 
         return readyEngine.createConversation(
             ConversationConfig(
@@ -190,7 +194,8 @@ class LiteRtLmEngineManager(
         history: List<ChatMessage> = emptyList(),
         systemPrompt: String? = null,
         enabledToolIds: Set<String>? = null,
-        memoryFolderPath: String? = null
+        memoryFolderPath: String? = null,
+        compactedSummary: String = ""
     ): Result<Unit> = withContext(dispatcher) {
         runCatching {
             val eng = engine ?: throw IllegalStateException("Engine not initialized")
@@ -206,7 +211,67 @@ class LiteRtLmEngineManager(
             conversation?.let { conv ->
                 runCatching { conv.close() }
             }
-            conversation = createUnifiedConversation(eng, history)
+            conversation = createUnifiedConversation(eng, history, compactedSummary)
+        }
+    }
+
+
+    /**
+     * Fast on-device context compaction using a lightweight tool-less non-thinking Conversation.
+     */
+    suspend fun summarizeForCompaction(
+        messagesToCompact: List<ChatMessage>,
+        previousSummary: String
+    ): Result<String> = withContext(dispatcher) {
+        runCatching {
+            val eng = engine ?: throw IllegalStateException("Engine not initialized")
+            val transcript = buildString {
+                if (previousSummary.isNotBlank()) {
+                    appendLine("【既存の要約】")
+                    appendLine(previousSummary.trim())
+                    appendLine()
+                }
+                appendLine("【新しく圧縮する会話】")
+                for (m in messagesToCompact) {
+                    if (m.role == MessageRole.SYSTEM) continue
+                    val role = if (m.role == MessageRole.USER) "User" else "Assistant"
+                    val att = if (m.attachmentName != null) "[添付:${m.attachmentName}] " else ""
+                    appendLine("$role: ${att}${m.text.replace("\n", " ").take(600)}")
+                }
+            }.take(6000)
+
+            val tempConv = eng.createConversation(
+                ConversationConfig(
+                    systemInstruction = Contents.of(
+                        "あなたは会話コンテキスト圧縮器です。与えられた会話から、重要な事実・決定事項・ユーザーの好み・ファイルパス・未完了タスクだけを日本語の箇条書き（400文字以内）で簡潔に要約してください。前置きや挨拶は不要です。"
+                    ),
+                    tools = emptyList(),
+                    automaticToolCalling = false,
+                    thinkingConfig = ThinkingConfig(enableThinking = false)
+                )
+            )
+            val sb = StringBuilder()
+            try {
+                tempConv.sendMessageAsync(
+                    transcript,
+                    emptyMap(),
+                    null,
+                    null,
+                    null,
+                    null,
+                    ThinkingConfig(enableThinking = false),
+                    null,
+                    ToolChoice.None
+                ).collect { msg: Message ->
+                    val chunk = extractText(msg)
+                    if (chunk.isNotEmpty()) sb.append(chunk)
+                }
+            } finally {
+                runCatching { tempConv.close() }
+            }
+            sb.toString().trim().ifBlank {
+                throw IllegalStateException("要約の生成が空でした")
+            }
         }
     }
 

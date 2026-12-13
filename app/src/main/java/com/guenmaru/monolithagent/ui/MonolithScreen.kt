@@ -8,7 +8,11 @@ import android.graphics.BitmapFactory
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
+import androidx.compose.foundation.Canvas
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -44,6 +48,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Compress
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Description
@@ -89,7 +94,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -102,6 +112,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.guenmaru.monolithagent.R
 import com.guenmaru.monolithagent.audio.VoiceState
+import com.guenmaru.monolithagent.data.ToolCatalog
 import com.guenmaru.monolithagent.data.TtsEngineMode
 import com.guenmaru.monolithagent.model.ChatMessage
 import com.guenmaru.monolithagent.model.ChatSession
@@ -191,6 +202,25 @@ private fun MonolithScreenContent(
     var draftText by remember { mutableStateOf("") }
     var editingMessage by remember { mutableStateOf<ChatMessage?>(null) }
     var showAttachMenu by remember { mutableStateOf(false) }
+    var showContextDialog by remember { mutableStateOf(false) }
+
+    val promptTokens = remember(state.systemPrompt) { ToolCatalog.estimateTextTokens(state.systemPrompt) + 45 }
+    val toolsTokens = remember(state.enabledToolIds) { ToolCatalog.estimateToolsTokens(state.enabledToolIds) }
+    val safeCompactedCount = state.compactedCount.coerceIn(0, state.messages.size)
+    val uncompactedMessages = remember(state.messages, safeCompactedCount) {
+        state.messages.drop(safeCompactedCount)
+    }
+    val chatTokens = remember(uncompactedMessages, state.compactedSummary) {
+        val summaryTok = ToolCatalog.estimateTextTokens(state.compactedSummary)
+        val msgTok = uncompactedMessages.sumOf { m ->
+            ToolCatalog.estimateTextTokens(m.text) +
+                (if (m.thought.isNotBlank()) ToolCatalog.estimateTextTokens(m.thought) / 2 else 0) +
+                (if (m.isImageAttachment) 256 else 0)
+        }
+        summaryTok + msgTok
+    }
+    val totalUsedTokens = (promptTokens + toolsTokens + chatTokens).coerceAtMost(state.maxContextTokens)
+    val contextUsageRatio = (totalUsedTokens.toFloat() / state.maxContextTokens.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
     val listState = rememberLazyListState()
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
@@ -284,26 +314,21 @@ private fun MonolithScreenContent(
                     IconButton(onClick = { scope.launch { drawerState.open() } }) {
                         Icon(Icons.Default.Menu, contentDescription = "履歴", tint = colors.textPrimary)
                     }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "MONOLITH AGENT",
-                            color = colors.textPrimary,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 1.1.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        if (state.statusBanner.isNotBlank()) {
-                            Text(
-                                text = state.statusBanner,
-                                color = if (state.llmReady) colors.accentSecondary else colors.accentWarn,
-                                fontSize = 11.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
+                    Text(
+                        text = "MONOLITH AGENT",
+                        color = colors.textPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.1.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    ContextRingButton(
+                        ratio = contextUsageRatio,
+                        isCompacting = state.isCompacting,
+                        onClick = { showContextDialog = true }
+                    )
                     IconButton(
                         enabled = state.messages.isNotEmpty(),
                         onClick = {
@@ -375,21 +400,6 @@ private fun MonolithScreenContent(
                     if (state.isInitializing) {
                         CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = colors.accentPrimary)
                     }
-                }
-
-                if (state.recentToolLog != null) {
-                    Text(
-                        text = state.recentToolLog,
-                        color = colors.accentPrimary,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(colors.card)
-                            .padding(horizontal = 16.dp, vertical = 4.dp)
-                    )
                 }
 
                 // Chat Timeline + New Chat Full-Width Logo
@@ -610,6 +620,21 @@ private fun MonolithScreenContent(
             onRescan = { viewModel.refreshAndInitializeModels() },
             onOpenFullSettings = { viewModel.setShowSettingsScreen(true) },
             onDismiss = { viewModel.setShowSetupDialog(false) }
+        )
+    }
+
+    // Context Ring Detail & Compaction Dialog
+    if (showContextDialog) {
+        ContextDetailDialog(
+            promptTokens = promptTokens,
+            toolsTokens = toolsTokens,
+            chatTokens = chatTokens,
+            maxTokens = state.maxContextTokens,
+            compactedSummary = state.compactedSummary,
+            isCompacting = state.isCompacting,
+            canCompact = state.llmReady && !state.isGenerating && !state.isCompacting && uncompactedMessages.size >= 2,
+            onCompact = { viewModel.compactContext() },
+            onDismiss = { showContextDialog = false }
         )
     }
 
@@ -1246,4 +1271,287 @@ private fun QuickSetupDialog(
             }
         }
     )
+}
+
+@Composable
+private fun ContextRingButton(
+    ratio: Float,
+    isCompacting: Boolean,
+    onClick: () -> Unit
+) {
+    val colors = LocalMonolithColors.current
+    val animRatio by animateFloatAsState(
+        targetValue = ratio.coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = 380, easing = FastOutSlowInEasing),
+        label = "headerContextRing"
+    )
+    val pct = (ratio * 100f).toInt().coerceIn(0, 100)
+    val arcColor = when {
+        pct >= 85 -> colors.accentDanger
+        pct >= 70 -> colors.accentWarn
+        pct >= 55 -> colors.accentPrimary
+        else -> colors.accentSecondary
+    }
+
+    Box(
+        modifier = Modifier
+            .size(36.dp)
+            .clip(CircleShape)
+            .clickable { onClick() },
+        contentAlignment = Alignment.Center
+    ) {
+        if (isCompacting) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(22.dp),
+                strokeWidth = 2.4.dp,
+                color = colors.accentPrimary
+            )
+        } else {
+            Canvas(modifier = Modifier.size(26.dp)) {
+                val strokePx = 2.6.dp.toPx()
+                val inset = strokePx / 2f
+                val arcSize = Size(size.width - strokePx, size.height - strokePx)
+                drawArc(
+                    color = colors.border,
+                    startAngle = 0f,
+                    sweepAngle = 360f,
+                    useCenter = false,
+                    topLeft = Offset(inset, inset),
+                    size = arcSize,
+                    style = Stroke(width = strokePx, cap = StrokeCap.Round)
+                )
+                drawArc(
+                    color = arcColor,
+                    startAngle = -90f,
+                    sweepAngle = (animRatio * 360f).coerceAtLeast(if (pct > 0) 6f else 0f),
+                    useCenter = false,
+                    topLeft = Offset(inset, inset),
+                    size = arcSize,
+                    style = Stroke(width = strokePx, cap = StrokeCap.Round)
+                )
+            }
+            Text(
+                text = "$pct",
+                color = colors.textPrimary,
+                fontSize = 8.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold
+            )
+        }
+    }
+}
+
+@Composable
+private fun ContextDetailDialog(
+    promptTokens: Int,
+    toolsTokens: Int,
+    chatTokens: Int,
+    maxTokens: Int,
+    compactedSummary: String,
+    isCompacting: Boolean,
+    canCompact: Boolean,
+    onCompact: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val colors = LocalMonolithColors.current
+    val safeMax = maxTokens.coerceAtLeast(1)
+    val used = (promptTokens + toolsTokens + chatTokens).coerceAtMost(safeMax)
+    val free = (safeMax - used).coerceAtLeast(0)
+    val ratio = (used.toFloat() / safeMax.toFloat()).coerceIn(0f, 1f)
+    val pct = (ratio * 100f).toInt().coerceIn(0, 100)
+
+    val animRatio by animateFloatAsState(
+        targetValue = ratio,
+        animationSpec = tween(durationMillis = 420, easing = FastOutSlowInEasing),
+        label = "dialogRing"
+    )
+    val animPrompt by animateFloatAsState(
+        targetValue = (promptTokens.toFloat() / safeMax.toFloat()).coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = 380, easing = FastOutSlowInEasing),
+        label = "dialogPrompt"
+    )
+    val animTools by animateFloatAsState(
+        targetValue = (toolsTokens.toFloat() / safeMax.toFloat()).coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = 380, easing = FastOutSlowInEasing),
+        label = "dialogTools"
+    )
+    val animChat by animateFloatAsState(
+        targetValue = (chatTokens.toFloat() / safeMax.toFloat()).coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = 380, easing = FastOutSlowInEasing),
+        label = "dialogChat"
+    )
+
+    val ringColor = when {
+        pct >= 85 -> colors.accentDanger
+        pct >= 70 -> colors.accentWarn
+        pct >= 55 -> colors.accentPrimary
+        else -> colors.accentSecondary
+    }
+    var showSummary by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = colors.surface,
+        titleContentColor = colors.textPrimary,
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Box(modifier = Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val strokePx = 4.5.dp.toPx()
+                        val inset = strokePx / 2f
+                        val arcSize = Size(size.width - strokePx, size.height - strokePx)
+                        drawArc(
+                            color = colors.border,
+                            startAngle = 0f,
+                            sweepAngle = 360f,
+                            useCenter = false,
+                            topLeft = Offset(inset, inset),
+                            size = arcSize,
+                            style = Stroke(width = strokePx, cap = StrokeCap.Round)
+                        )
+                        drawArc(
+                            color = ringColor,
+                            startAngle = -90f,
+                            sweepAngle = animRatio * 360f,
+                            useCenter = false,
+                            topLeft = Offset(inset, inset),
+                            size = arcSize,
+                            style = Stroke(width = strokePx, cap = StrokeCap.Round)
+                        )
+                    }
+                    Text(
+                        text = "$pct%",
+                        color = ringColor,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                Column {
+                    Text("コンテキスト", fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        text = "$used / $safeMax",
+                        color = colors.textSecondary,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                // Horizontal stacked bar
+                Canvas(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(12.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .border(1.dp, colors.border, RoundedCornerShape(999.dp))
+                ) {
+                    val w = size.width
+                    val h = size.height
+                    drawRoundRect(
+                        color = colors.bg,
+                        topLeft = Offset.Zero,
+                        size = Size(w, h),
+                        cornerRadius = CornerRadius(h / 2f, h / 2f)
+                    )
+                    val pW = (w * animPrompt).coerceAtMost(w)
+                    val tW = (w * animTools).coerceAtMost((w - pW).coerceAtLeast(0f))
+                    val cW = (w * animChat).coerceAtMost((w - pW - tW).coerceAtLeast(0f))
+                    if (pW > 0f) drawRect(colors.accentPrimary, Offset.Zero, Size(pW, h))
+                    if (tW > 0f) drawRect(colors.accentWarn, Offset(pW, 0f), Size(tW, h))
+                    if (cW > 0f) drawRect(colors.accentSecondary, Offset(pW + tW, 0f), Size(cW, h))
+                }
+
+                // Legend grid
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    ContextLegendRow(colors.accentPrimary, "プロンプト", promptTokens)
+                    ContextLegendRow(colors.accentWarn, "ツール", toolsTokens)
+                    ContextLegendRow(colors.accentSecondary, "会話", chatTokens)
+                    ContextLegendRow(colors.border, "空き", free)
+                }
+
+                if (compactedSummary.isNotBlank()) {
+                    Text(
+                        text = if (showSummary) "▼ 圧縮済" else "▶ 圧縮済",
+                        color = colors.accentSecondary,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        modifier = Modifier.clickable { showSummary = !showSummary }
+                    )
+                    if (showSummary) {
+                        Text(
+                            text = compactedSummary,
+                            color = colors.textSecondary,
+                            fontSize = 11.sp,
+                            lineHeight = 16.sp,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 120.dp)
+                                .verticalScroll(rememberScrollState())
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(colors.bg)
+                                .padding(8.dp)
+                        )
+                    }
+                }
+
+                Button(
+                    enabled = canCompact,
+                    onClick = onCompact,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.chipSelectedBg,
+                        contentColor = colors.accentPrimary
+                    ),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    if (isCompacting) {
+                        CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp, color = colors.accentPrimary)
+                        Spacer(Modifier.width(8.dp))
+                        Text("圧縮中...", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    } else {
+                        Icon(Icons.Default.Compress, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("圧縮", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("閉じる", color = colors.textSecondary)
+            }
+        }
+    )
+}
+
+@Composable
+private fun ContextLegendRow(dotColor: Color, label: String, tokens: Int) {
+    val colors = LocalMonolithColors.current
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(dotColor)
+            )
+            Text(label, color = colors.textPrimary, fontSize = 12.sp)
+        }
+        Text(
+            text = "$tokens",
+            color = colors.textSecondary,
+            fontSize = 12.sp,
+            fontFamily = FontFamily.Monospace
+        )
+    }
 }

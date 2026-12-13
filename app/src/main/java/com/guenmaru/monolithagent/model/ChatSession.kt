@@ -7,5 +7,7 @@ data class ChatSession(
     val title: String = "新しいチャット",
     val createdAtMs: Long = System.currentTimeMillis(),
     val updatedAtMs: Long = System.currentTimeMillis(),
-    val messages: List<ChatMessage> = emptyList()
+    val messages: List<ChatMessage> = emptyList(),
+    val compactedSummary: String = "",
+    val compactedCount: Int = 0
 )

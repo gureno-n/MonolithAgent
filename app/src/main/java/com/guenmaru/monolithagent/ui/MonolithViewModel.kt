@@ -65,6 +65,9 @@ data class MonolithUiState(
     val activeSessionId: String = "",
     val activeSessionTitle: String = "新しいチャット",
     val messages: List<ChatMessage> = emptyList(),
+    val compactedSummary: String = "",
+    val compactedCount: Int = 0,
+    val isCompacting: Boolean = false,
     val pendingAttachment: PendingAttachment? = null,
     val isGenerating: Boolean = false,
     val voiceState: VoiceState = VoiceState.IDLE,
@@ -160,7 +163,9 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 sessions = sessionList,
                 activeSessionId = initialSession.id,
                 activeSessionTitle = initialSession.title,
-                messages = initialSession.messages
+                messages = initialSession.messages,
+                compactedSummary = initialSession.compactedSummary,
+                compactedCount = initialSession.compactedCount.coerceIn(0, initialSession.messages.size)
             )
         }
         refreshAndInitializeModels()
@@ -478,10 +483,11 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         if (!state.llmReady || state.isGenerating) return
         viewModelScope.launch {
             llmManager.resetConversation(
-                history = state.messages,
+                history = state.messages.drop(state.compactedCount.coerceIn(0, state.messages.size)),
                 systemPrompt = state.systemPrompt,
                 enabledToolIds = state.enabledToolIds,
-                memoryFolderPath = state.memoryFolderPath
+                memoryFolderPath = state.memoryFolderPath,
+                compactedSummary = state.compactedSummary
             )
         }
     }
@@ -545,7 +551,8 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     systemPrompt = stateSnap.systemPrompt,
                     enabledToolIds = stateSnap.enabledToolIds,
                     memoryFolderPath = stateSnap.memoryFolderPath,
-                    initialHistory = stateSnap.messages
+                    initialHistory = stateSnap.messages.drop(stateSnap.compactedCount.coerceIn(0, stateSnap.messages.size)),
+                    compactedSummary = stateSnap.compactedSummary
                 )
                 res.onSuccess { chosen ->
                     llmOk = true
@@ -594,6 +601,8 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     activeSessionId = fresh.id,
                     activeSessionTitle = fresh.title,
                     messages = emptyList(),
+                    compactedSummary = "",
+                    compactedCount = 0,
                     pendingAttachment = null,
                     recentToolLog = null
                 )
@@ -619,15 +628,19 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     activeSessionId = target.id,
                     activeSessionTitle = target.title,
                     messages = target.messages,
+                    compactedSummary = target.compactedSummary,
+                    compactedCount = target.compactedCount.coerceIn(0, target.messages.size),
                     pendingAttachment = null,
                     recentToolLog = null
                 )
             }
             if (_uiState.value.llmReady) {
                 llmManager.resetConversation(
-                    history = target.messages,
+                    history = target.messages.drop(target.compactedCount.coerceIn(0, target.messages.size)),
                     systemPrompt = _uiState.value.systemPrompt,
-                    enabledToolIds = _uiState.value.enabledToolIds
+                    enabledToolIds = _uiState.value.enabledToolIds,
+                    memoryFolderPath = _uiState.value.memoryFolderPath,
+                    compactedSummary = target.compactedSummary
                 )
             }
         }
@@ -662,12 +675,20 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                         activeSessionId = next.id,
                         activeSessionTitle = next.title,
                         messages = next.messages,
+                        compactedSummary = next.compactedSummary,
+                        compactedCount = next.compactedCount.coerceIn(0, next.messages.size),
                         pendingAttachment = null,
                         recentToolLog = null
                     )
                 }
                 if (_uiState.value.llmReady) {
-                    llmManager.resetConversation(next.messages, _uiState.value.systemPrompt, _uiState.value.enabledToolIds)
+                    llmManager.resetConversation(
+                        history = next.messages.drop(next.compactedCount.coerceIn(0, next.messages.size)),
+                        systemPrompt = _uiState.value.systemPrompt,
+                        enabledToolIds = _uiState.value.enabledToolIds,
+                        memoryFolderPath = _uiState.value.memoryFolderPath,
+                        compactedSummary = next.compactedSummary
+                    )
                 }
             } else {
                 _uiState.update { it.copy(sessions = remaining) }
@@ -709,18 +730,25 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
 
         viewModelScope.launch {
             stopGeneration()
+            val keepCompacted = idx >= _uiState.value.compactedCount
+            val nextSummary = if (keepCompacted) _uiState.value.compactedSummary else ""
+            val nextCompactedCount = if (keepCompacted) _uiState.value.compactedCount.coerceIn(0, preceding.size) else 0
             _uiState.update {
                 it.copy(
                     messages = preceding,
+                    compactedSummary = nextSummary,
+                    compactedCount = nextCompactedCount,
                     pendingAttachment = carriedAttachment,
                     activeSessionTitle = if (preceding.isEmpty()) finalPrompt.replace("\n", " ").take(28).ifBlank { "新しいチャット" } else it.activeSessionTitle,
                     recentToolLog = null
                 )
             }
             llmManager.resetConversation(
-                history = preceding,
+                history = preceding.drop(nextCompactedCount),
                 systemPrompt = _uiState.value.systemPrompt,
-                enabledToolIds = _uiState.value.enabledToolIds
+                enabledToolIds = _uiState.value.enabledToolIds,
+                memoryFolderPath = _uiState.value.memoryFolderPath,
+                compactedSummary = nextSummary
             )
             sendUserMessage(finalPrompt, InteractionMode.TEXT)
         }
@@ -952,6 +980,52 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun compactContext() {
+        val state = _uiState.value
+        if (!state.llmReady || state.isGenerating || state.isCompacting) return
+        val safeOffset = state.compactedCount.coerceIn(0, state.messages.size)
+        val uncompacted = state.messages.drop(safeOffset)
+        if (uncompacted.size < 2) {
+            _uiState.update { it.copy(statusBanner = "圧縮対象なし") }
+            return
+        }
+
+        val keepTail = if (uncompacted.size >= 4) 2 else 0
+        val toCompact = if (keepTail > 0) uncompacted.dropLast(keepTail) else uncompacted
+        val remainingTail = if (keepTail > 0) state.messages.takeLast(keepTail) else emptyList()
+        val newCompactedCount = state.messages.size - remainingTail.size
+
+        _uiState.update { it.copy(isCompacting = true, statusBanner = "圧縮中...") }
+        viewModelScope.launch(Dispatchers.Default) {
+            val res = llmManager.summarizeForCompaction(toCompact, state.compactedSummary)
+            res.onSuccess { summary ->
+                llmManager.resetConversation(
+                    history = remainingTail,
+                    systemPrompt = _uiState.value.systemPrompt,
+                    enabledToolIds = _uiState.value.enabledToolIds,
+                    memoryFolderPath = _uiState.value.memoryFolderPath,
+                    compactedSummary = summary
+                )
+                _uiState.update {
+                    it.copy(
+                        compactedSummary = summary,
+                        compactedCount = newCompactedCount,
+                        isCompacting = false,
+                        statusBanner = "圧縮完了"
+                    )
+                }
+                persistActiveSession()
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isCompacting = false,
+                        statusBanner = "圧縮失敗: ${err.message}"
+                    )
+                }
+            }
+        }
+    }
+
     fun stopGeneration() {
         llmManager.cancelActiveGeneration()
         voiceController.interruptOutput()
@@ -992,7 +1066,9 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             title = state.activeSessionTitle,
             createdAtMs = existing?.createdAtMs ?: System.currentTimeMillis(),
             updatedAtMs = System.currentTimeMillis(),
-            messages = state.messages.map { it.copy(isStreaming = false) }
+            messages = state.messages.map { it.copy(isStreaming = false) },
+            compactedSummary = state.compactedSummary,
+            compactedCount = state.compactedCount.coerceIn(0, state.messages.size)
         )
         _uiState.update { s ->
             val others = s.sessions.filterNot { it.id == updated.id }

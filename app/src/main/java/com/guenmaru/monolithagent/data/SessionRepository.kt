@@ -27,7 +27,9 @@ class SessionRepository(appContext: Context) {
         val title: String? = null,
         val createdAtMs: Long? = null,
         val updatedAtMs: Long? = null,
-        val messages: List<StoredMessageDto>? = null
+        val messages: List<StoredMessageDto>? = null,
+        val compactedSummary: String? = null,
+        val compactedCount: Int? = null
     )
 
     private data class StoredMessageDto(
@@ -72,7 +74,9 @@ class SessionRepository(appContext: Context) {
                     title = dto.title?.ifBlank { "チャット履歴" } ?: "チャット履歴",
                     createdAtMs = dto.createdAtMs ?: file.lastModified(),
                     updatedAtMs = dto.updatedAtMs ?: file.lastModified(),
-                    messages = msgs
+                    messages = msgs,
+                    compactedSummary = dto.compactedSummary.orEmpty(),
+                    compactedCount = (dto.compactedCount ?: 0).coerceIn(0, msgs.size)
                 )
             }.getOrNull()
         }.sortedByDescending { it.updatedAtMs }
@@ -101,7 +105,9 @@ class SessionRepository(appContext: Context) {
                     attachmentPath = m.attachmentPath,
                     isImageAttachment = m.isImageAttachment
                 )
-            }
+            },
+            compactedSummary = session.compactedSummary,
+            compactedCount = session.compactedCount
         )
         val json = gson.toJson(dto)
         runCatching {
