@@ -1256,6 +1256,12 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     userText = llmPrompt,
                     mode = mode,
                     imageFilePath = imagePathForLlm,
+                    autoCompactEnabled = stateNow.autoCompactEnabled,
+                    onStatusChanged = { st ->
+                        updateAssistantMessage(assistantMsg.id) { msg ->
+                            if (msg.text.isBlank()) msg.copy(statusText = st) else msg
+                        }
+                    },
                     onThoughtDelta = onThought,
                     onTextDelta = onText
                 )

@@ -11,7 +11,11 @@ import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.LogSeverity
 import com.google.ai.edge.litertlm.Message
 import com.google.ai.edge.litertlm.ThinkingConfig
+import com.google.ai.edge.litertlm.ToolCall
 import com.google.ai.edge.litertlm.ToolChoice
+import com.google.gson.Gson
+import com.google.gson.JsonElement
+import com.google.gson.JsonObject
 import com.google.ai.edge.litertlm.tool
 import com.guenmaru.monolithagent.data.AppSettingsRepository
 import com.guenmaru.monolithagent.data.ToolCatalog
@@ -52,6 +56,11 @@ class LiteRtLmEngineManager(
     private var activeSystemPrompt: String = AppSettingsRepository.DEFAULT_SYSTEM_PROMPT
     private var activeEnabledToolIds: Set<String> = ToolCatalog.defaultEnabledIds
     private var activeMemoryFolderPath: String = AppSettingsRepository.DEFAULT_MEMORY_FOLDER_PATH
+    private var activeCompactedSummary: String = ""
+    private val gson = Gson()
+    private val cancelRequested = AtomicBoolean(false)
+    @Volatile
+    private var activeSummaryConv: Conversation? = null
     private val isClosed = AtomicBoolean(false)
 
     val isReady: Boolean get() = engine != null && conversation != null
@@ -128,6 +137,7 @@ class LiteRtLmEngineManager(
             activeSystemPrompt = systemPrompt.ifBlank { AppSettingsRepository.DEFAULT_SYSTEM_PROMPT }
             activeEnabledToolIds = enabledToolIds
             activeMemoryFolderPath = memoryFolderPath.trim().ifBlank { AppSettingsRepository.DEFAULT_MEMORY_FOLDER_PATH }
+            activeCompactedSummary = compactedSummary
             conversation = createUnifiedConversation(readyEngine, initialHistory, compactedSummary)
             chosenLabel
         }
@@ -161,7 +171,7 @@ class LiteRtLmEngineManager(
             ConversationConfig(
                 systemInstruction = Contents.of(fullSystemPrompt),
                 tools = enabledToolSets.map { tool(it) },
-                automaticToolCalling = true,
+                automaticToolCalling = false,
                 thinkingConfig = ThinkingConfig(enableThinking = true)
             )
         )
@@ -211,6 +221,7 @@ class LiteRtLmEngineManager(
             conversation?.let { conv ->
                 runCatching { conv.close() }
             }
+            activeCompactedSummary = compactedSummary
             conversation = createUnifiedConversation(eng, history, compactedSummary)
         }
     }
@@ -275,15 +286,57 @@ class LiteRtLmEngineManager(
         }
     }
 
+    private suspend fun summarizeMidLoop(eng: Engine, transcript: String): String? {
+        if (cancelRequested.get() || transcript.isBlank()) return null
+        val tempConv = eng.createConversation(
+            ConversationConfig(
+                systemInstruction = Contents.of(
+                    "あなたはエージェントのタスク実行中コンテキスト圧縮器です。これまでのやり取りとツール実行結果を、タスク継続に必要な事実・判明した内容・ファイルパス・未完了ステップに絞って日本語の箇条書き（350文字以内）で簡潔に要約してください。前置き不要。"
+                ),
+                tools = emptyList(),
+                automaticToolCalling = false,
+                thinkingConfig = ThinkingConfig(enableThinking = false)
+            )
+        )
+        activeSummaryConv = tempConv
+        val sb = StringBuilder()
+        return try {
+            tempConv.sendMessageAsync(
+                transcript.take(5500),
+                emptyMap(),
+                null,
+                null,
+                null,
+                null,
+                ThinkingConfig(enableThinking = false),
+                null,
+                ToolChoice.None
+            ).collect { msg: Message ->
+                val chunk = extractText(msg)
+                if (chunk.isNotEmpty()) sb.append(chunk)
+            }
+            sb.toString().trim().take(1000).ifBlank { null }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            if (activeSummaryConv === tempConv) activeSummaryConv = null
+            runCatching { tempConv.close() }
+        }
+    }
+
     suspend fun streamReply(
         userText: String,
         mode: InteractionMode,
         imageFilePath: String? = null,
+        autoCompactEnabled: Boolean = true,
+        onStatusChanged: (String) -> Unit = {},
         onThoughtDelta: (String) -> Unit,
         onTextDelta: (String) -> Unit
     ): Result<Unit> = withContext(dispatcher) {
+        cancelRequested.set(false)
         runCatching {
-            val conv = conversation ?: throw IllegalStateException("LLM is not initialized")
+            val eng = engine ?: throw IllegalStateException("LLM engine is not initialized")
+            var activeConv = conversation ?: throw IllegalStateException("LLM is not initialized")
 
             val prompt = when (mode) {
                 InteractionMode.TEXT -> userText
@@ -302,55 +355,166 @@ class LiteRtLmEngineManager(
             }
 
             val validImagePath = imageFilePath?.takeIf { it.isNotBlank() && activeVisionEnabled && File(it).exists() }
-
-            val flow = if (validImagePath != null) {
-                val multimodalContents = Contents.of(
-                    listOf(
-                        Content.ImageFile(validImagePath),
-                        Content.Text(prompt)
+            var nextMessage: Message = if (validImagePath != null) {
+                Message.user(
+                    Contents.of(
+                        listOf(
+                            Content.ImageFile(validImagePath),
+                            Content.Text(prompt)
+                        )
                     )
                 )
-                conv.sendMessageAsync(
-                    multimodalContents,
-                    emptyMap(),
-                    null,
-                    null,
-                    null,
-                    null,
-                    thinkingConfig,
-                    null,
-                    toolChoice
-                )
             } else {
-                conv.sendMessageAsync(
-                    prompt,
-                    emptyMap(),
-                    null,
-                    null,
-                    null,
-                    null,
-                    thinkingConfig,
-                    null,
-                    toolChoice
-                )
+                Message.user(prompt)
             }
 
-            flow
-                .catch { throw it }
-                .collect { msg: Message ->
-                    val thoughtChunk = msg.channels["thought"].orEmpty()
-                    if (thoughtChunk.isNotEmpty()) {
-                        onThoughtDelta(thoughtChunk)
+            val turnTrace = StringBuilder()
+            turnTrace.appendLine("User: ${prompt.replace("\n", " ").take(800)}")
+
+            val threshold = (activeMaxTokens * 0.80f).toInt()
+            var midCompactionCount = 0
+            var round = 0
+
+            while (round < 8 && !cancelRequested.get()) {
+                round++
+                val roundText = StringBuilder()
+                val pendingToolCalls = mutableListOf<ToolCall>()
+
+                activeConv.sendMessageAsync(
+                    nextMessage,
+                    emptyMap(),
+                    null,
+                    null,
+                    null,
+                    null,
+                    thinkingConfig,
+                    null,
+                    toolChoice
+                )
+                    .catch { throw it }
+                    .collect { msg: Message ->
+                        val thoughtChunk = msg.channels["thought"].orEmpty()
+                        if (thoughtChunk.isNotEmpty()) {
+                            onThoughtDelta(thoughtChunk)
+                        }
+                        val textChunk = extractText(msg)
+                        if (textChunk.isNotEmpty()) {
+                            roundText.append(textChunk)
+                            onTextDelta(textChunk)
+                        }
+                        if (msg.toolCalls.isNotEmpty()) {
+                            pendingToolCalls.addAll(msg.toolCalls)
+                        }
                     }
-                    val textChunk = extractText(msg)
-                    if (textChunk.isNotEmpty()) {
-                        onTextDelta(textChunk)
+
+                if (roundText.isNotBlank()) {
+                    turnTrace.appendLine("Assistant: ${roundText.toString().replace("\n", " ").take(500)}")
+                }
+
+                if (pendingToolCalls.isEmpty() || cancelRequested.get()) break
+
+                // Execute requested tools locally via SDK ToolManager
+                val rawResults = mutableListOf<Pair<String, JsonElement>>()
+                for (tc in pendingToolCalls) {
+                    if (cancelRequested.get()) break
+                    onStatusChanged("ツール実行: ${tc.name}")
+                    val argsObj = runCatching {
+                        val el = gson.toJsonTree(tc.arguments)
+                        if (el != null && el.isJsonObject) el.asJsonObject else JsonObject()
+                    }.getOrDefault(JsonObject())
+
+                    val resultEl: JsonElement = runCatching {
+                        activeConv.toolManager.execute(tc.name, argsObj)
+                    }.getOrElse { err ->
+                        gson.toJsonTree(mapOf("status" to "error", "message" to (err.message ?: "tool failed")))
+                    }
+                    rawResults += tc.name to resultEl
+                    turnTrace.appendLine("Tool(${tc.name}): ${resultEl.toString().replace("\n", " ").take(500)}")
+                }
+
+                if (cancelRequested.get()) break
+
+                // Check real KV-cache token usage + incoming tool outputs
+                val currentKvTokens = runCatching { activeConv.getTokenCount() }.getOrDefault(0)
+                val perToolCharCap = ((activeMaxTokens * 0.40f) / rawResults.size.coerceAtLeast(1)).toInt()
+                    .coerceIn(1000, 10000)
+
+                var addedTokens = 0
+                var trimmedAny = false
+                val safeToolPairs = rawResults.map { (name, el) ->
+                    val serialized = el.toString()
+                    val finalPayload: Any = if (autoCompactEnabled && serialized.length > perToolCharCap) {
+                        trimmedAny = true
+                        val headLen = (perToolCharCap * 0.70f).toInt()
+                        val tailLen = (perToolCharCap * 0.25f).toInt()
+                        val clipped = serialized.take(headLen) +
+                            "\n...（コンテキスト保護のため中略: 元${serialized.length}文字）...\n" +
+                            serialized.takeLast(tailLen)
+                        mapOf("result" to clipped)
+                    } else {
+                        el
+                    }
+                    addedTokens += ToolCatalog.estimateTextTokens(finalPayload.toString()) + 16
+                    name to finalPayload
+                }
+
+                if (trimmedAny) {
+                    onToolLog("✂ ツール出力トリミング(Local): 長文結果を安全長に調整")
+                }
+
+                val projectedTokens = currentKvTokens + addedTokens
+                if (autoCompactEnabled && threshold > 0 && projectedTokens >= threshold && midCompactionCount < 2) {
+                    onStatusChanged("途中圧縮中...")
+                    val midSummary = summarizeMidLoop(eng, turnTrace.toString())
+                    if (!midSummary.isNullOrBlank() && !cancelRequested.get()) {
+                        val mergedSummary = buildString {
+                            if (activeCompactedSummary.isNotBlank()) {
+                                appendLine(activeCompactedSummary.trim())
+                                appendLine()
+                            }
+                            appendLine("【タスク実行中の途中圧縮要約】")
+                            append(midSummary.trim())
+                        }.trim()
+
+                        runCatching { activeConv.close() }
+                        val freshConv = createUnifiedConversation(
+                            readyEngine = eng,
+                            history = emptyList(),
+                            compactedSummary = mergedSummary
+                        )
+                        conversation = freshConv
+                        activeConv = freshConv
+                        midCompactionCount++
+
+                        val continuationPrompt = buildString {
+                            appendLine("以下の依頼を途中圧縮の要約を踏まえて続行してください。")
+                            appendLine("【元の依頼】${prompt.take(1000)}")
+                            appendLine("【直前のツール実行結果】")
+                            for ((name, payload) in safeToolPairs) {
+                                appendLine("- $name: ${payload.toString().take(perToolCharCap)}")
+                            }
+                            appendLine("上記の結果をもとに次のステップまたは最終回答を出力してください。")
+                        }
+                        val afterKvTokens = runCatching { freshConv.getTokenCount() }.getOrDefault(0)
+                        onToolLog("⚡ 途中圧縮(Local): ${currentKvTokens}→${afterKvTokens} tok")
+                        onStatusChanged("応答生成中...")
+                        nextMessage = Message.user(continuationPrompt)
+                        continue
                     }
                 }
+
+                onStatusChanged("応答生成中...")
+                val toolContents = safeToolPairs.map { (name, payload) ->
+                    Content.ToolResponse(name, payload)
+                }
+                nextMessage = Message.tool(Contents.of(toolContents))
+            }
         }
     }
 
     fun cancelActiveGeneration() {
+        cancelRequested.set(true)
+        runCatching { activeSummaryConv?.cancelProcess() }
         runCatching { conversation?.cancelProcess() }
     }
 
