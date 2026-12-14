@@ -46,6 +46,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
@@ -62,6 +63,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.Refresh
@@ -333,7 +335,7 @@ private fun MonolithScreenContent(
                         Icon(Icons.Default.Menu, contentDescription = "履歴", tint = colors.textPrimary)
                     }
                     Text(
-                        text = "MONOLITH AGENT",
+                        text = "MonolithAgent",
                         color = colors.textPrimary,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold,
@@ -960,7 +962,6 @@ private fun ChatBubble(
                     .clip(RoundedCornerShape(12.dp))
                     .background(if (isUser) colors.userBubble else colors.surface)
                     .border(1.dp, if (isUser) colors.accentPrimary.copy(alpha = 0.35f) else colors.border, RoundedCornerShape(12.dp))
-                    .then(if (isUser) Modifier.clickable { showUserMenu = true } else Modifier)
                     .padding(12.dp)
             ) {
                 Row(
@@ -984,7 +985,7 @@ private fun ChatBubble(
                         )
                     }
                     Spacer(Modifier.weight(1f))
-                    if (message.text.isNotBlank() && !isUser) {
+                    if (message.text.isNotBlank()) {
                         Icon(
                             imageVector = if (copiedRecently) Icons.Default.Check else Icons.Default.ContentCopy,
                             contentDescription = "コピー",
@@ -999,6 +1000,17 @@ private fun ChatBubble(
                                         copiedRecently = false
                                     }
                                 }
+                        )
+                    }
+                    if (isUser) {
+                        Spacer(Modifier.width(4.dp))
+                        Icon(
+                            imageVector = Icons.Default.MoreVert,
+                            contentDescription = "操作",
+                            tint = colors.textSecondary.copy(alpha = 0.75f),
+                            modifier = Modifier
+                                .size(16.dp)
+                                .clickable { showUserMenu = true }
                         )
                     }
                 }
@@ -1092,12 +1104,14 @@ private fun ChatBubble(
                     }
                     if (showThought) {
                         Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = message.thought,
-                            color = colors.textSecondary,
-                            fontSize = 12.sp,
-                            lineHeight = 17.sp
-                        )
+                        SelectionContainer {
+                            Text(
+                                text = message.thought,
+                                color = colors.textSecondary,
+                                fontSize = 12.sp,
+                                lineHeight = 17.sp
+                            )
+                        }
                     }
                 }
 
@@ -1107,12 +1121,14 @@ private fun ChatBubble(
                         statusText = message.statusText.ifBlank { "読込中..." }
                     )
                 } else {
-                    Text(
-                        text = message.text,
-                        color = colors.textPrimary,
-                        fontSize = 14.sp,
-                        lineHeight = 21.sp
-                    )
+                    SelectionContainer {
+                        Text(
+                            text = message.text,
+                            color = colors.textPrimary,
+                            fontSize = 14.sp,
+                            lineHeight = 21.sp
+                        )
+                    }
                 }
             }
 
