@@ -135,6 +135,7 @@ import com.guenmaru.monolithagent.model.InteractionMode
 import com.guenmaru.monolithagent.model.MessageRole
 import com.guenmaru.monolithagent.model.PendingAttachment
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import java.io.File
 import java.text.SimpleDateFormat
@@ -509,6 +510,8 @@ private fun MonolithScreenContent(
 
                 // Bottom Input Bar (isolated composable to prevent full-screen recomposition on typing/IME)
                 ChatInputBar(
+                    draftTextFlow = viewModel.draftText,
+                    onDraftTextChange = { viewModel.updateDraftText(it) },
                     isDictating = state.isDictating,
                     hasPendingAttachment = state.pendingAttachment != null,
                     isGenerating = state.isGenerating,
@@ -1637,6 +1640,8 @@ private fun StatusLineIndicator(statusText: String) {
 
 @Composable
 private fun ChatInputBar(
+    draftTextFlow: StateFlow<String>,
+    onDraftTextChange: (String) -> Unit,
     isDictating: Boolean,
     hasPendingAttachment: Boolean,
     isGenerating: Boolean,
@@ -1654,12 +1659,13 @@ private fun ChatInputBar(
     onToggleVoiceMode: () -> Unit
 ) {
     val colors = LocalMonolithColors.current
-    var draftText by remember { mutableStateOf("") }
+    val draftText by draftTextFlow.collectAsState()
     var showAttachMenu by remember { mutableStateOf(false) }
 
     LaunchedEffect(pendingDictationText) {
         if (!pendingDictationText.isNullOrBlank()) {
-            draftText = if (draftText.isBlank()) pendingDictationText else "$draftText $pendingDictationText"
+            val next = if (draftText.isBlank()) pendingDictationText else "$draftText $pendingDictationText"
+            onDraftTextChange(next)
             onConsumeDictationText()
         }
     }
@@ -1750,7 +1756,7 @@ private fun ChatInputBar(
 
         OutlinedTextField(
             value = draftText,
-            onValueChange = { draftText = it },
+            onValueChange = { onDraftTextChange(it) },
             modifier = Modifier.weight(1f),
             placeholder = { Text("入力...", color = colors.textSecondary, fontSize = 14.sp) },
             singleLine = false,
@@ -1787,7 +1793,7 @@ private fun ChatInputBar(
                     .background(if (canSend) colors.accentPrimary else colors.buttonSurface)
                     .clickable(enabled = canSend) {
                         val toSend = draftText
-                        draftText = ""
+                        onDraftTextChange("")
                         onSendMessage(toSend)
                     },
                 contentAlignment = Alignment.Center

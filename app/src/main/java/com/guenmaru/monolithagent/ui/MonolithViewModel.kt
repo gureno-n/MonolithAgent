@@ -33,6 +33,7 @@ import com.guenmaru.monolithagent.model.PendingAttachment
 import com.guenmaru.monolithagent.schedule.ScheduleManager
 import com.guenmaru.monolithagent.schedule.ScheduleRepository
 import com.guenmaru.monolithagent.schedule.ScheduledTask
+import com.guenmaru.monolithagent.service.AgentForegroundService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -122,6 +123,14 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         )
     )
     val uiState: StateFlow<MonolithUiState> = _uiState.asStateFlow()
+
+    private val _draftText = MutableStateFlow(settingsRepo.loadDraftText())
+    val draftText: StateFlow<String> = _draftText.asStateFlow()
+
+    fun updateDraftText(text: String) {
+        _draftText.value = text
+        settingsRepo.saveDraftText(text)
+    }
 
     @Volatile
     private var activeAssistantMsgId: String? = null
@@ -1190,6 +1199,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             )
         }
         persistActiveSession()
+        AgentForegroundService.start(getApplication(), "タスク実行中...")
 
         // Always allocate a voice epoch so toggling voice mode ON/OFF mid-stream works seamlessly
         val voiceEpoch = voiceController.markGenerationStarted()
@@ -1264,6 +1274,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     imageFilePath = imagePathForLlm,
                     autoCompactEnabled = stateNow.autoCompactEnabled,
                     onStatusChanged = { st ->
+                        AgentForegroundService.updateStatus(getApplication(), st)
                         updateAssistantMessage(assistantMsg.id) { msg ->
                             if (msg.text.isBlank()) msg.copy(statusText = st) else msg
                         }
@@ -1278,6 +1289,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     imageFilePath = imagePathForLlm,
                     autoCompactEnabled = stateNow.autoCompactEnabled,
                     onStatusChanged = { st ->
+                        AgentForegroundService.updateStatus(getApplication(), st)
                         updateAssistantMessage(assistantMsg.id) { msg ->
                             if (msg.text.isBlank()) msg.copy(statusText = st) else msg
                         }
@@ -1317,6 +1329,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     msg.copy(text = errText, isStreaming = false, statusText = "")
                 }
             } finally {
+                AgentForegroundService.stop(getApplication())
                 activeAssistantMsgId = null
                 _uiState.update { it.copy(isGenerating = false) }
                 persistActiveSession()
@@ -1360,7 +1373,9 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 _uiState.update { it.copy(dictationStatus = st) }
             },
             onResult = { text ->
-                _uiState.update { it.copy(pendingDictationText = text) }
+                val cur = _draftText.value
+                val next = if (cur.isBlank()) text else "$cur $text"
+                updateDraftText(next)
             },
             onFinished = {
                 _uiState.update { it.copy(isDictating = false, dictationStatus = "") }
@@ -1510,6 +1525,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun stopGeneration() {
+        AgentForegroundService.stop(getApplication())
         if (llmManager.isReady) { viewModelScope.launch(Dispatchers.IO) { llmManager.cancelActiveGeneration() } }
         remoteLlmClient.cancelActiveRequest()
         voiceController.interruptOutput()
@@ -1565,6 +1581,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
     }
 
     override fun onCleared() {
+        AgentForegroundService.stop(getApplication())
         voiceController.stopDictation(transcribeCaptured = false)
         voiceController.stop()
         androidTts.release()

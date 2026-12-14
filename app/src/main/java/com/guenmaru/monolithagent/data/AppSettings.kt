@@ -214,6 +214,12 @@ class AppSettingsRepository(context: Context) {
         prefs.edit().putString(KEY_ARCHIVE_FOLDER_PATH, clean).apply()
     }
 
+    fun loadDraftText(): String = prefs.getString(KEY_DRAFT_TEXT, "") ?: ""
+
+    fun saveDraftText(text: String) {
+        prefs.edit().putString(KEY_DRAFT_TEXT, text).apply()
+    }
+
     companion object {
         private const val PREFS_NAME = "monolith_prefs"
         private const val KEY_THEME_MODE = "theme_mode"
@@ -231,6 +237,7 @@ class AppSettingsRepository(context: Context) {
         private const val KEY_MEMORY_FOLDER_PATH = "memory_folder_path"
         private const val KEY_EXPORT_FOLDER_PATH = "export_folder_path"
         private const val KEY_ARCHIVE_FOLDER_PATH = "archive_folder_path"
+        private const val KEY_DRAFT_TEXT = "draft_text"
 
         const val LOCAL_DEFAULT_MODEL_ID = "local:default"
         const val DEFAULT_REMOTE_URL = "http://192.168.1.10:11434"
