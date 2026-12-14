@@ -13,6 +13,18 @@ enum class AppThemeMode(val label: String) {
     OBSIDIAN_NAVY("Obsidian")
 }
 
+enum class LlmProvider {
+    LOCAL,
+    REMOTE
+}
+
+data class LlmModelOption(
+    val id: String,
+    val label: String,
+    val provider: LlmProvider,
+    val modelName: String
+)
+
 data class ToolDescriptor(
     val id: String,
     val displayName: String,
@@ -65,6 +77,10 @@ object ToolCatalog {
 
 data class AppSettingsData(
     val themeMode: AppThemeMode = AppThemeMode.TERMINAL_BLACK,
+    val selectedModelId: String = AppSettingsRepository.LOCAL_DEFAULT_MODEL_ID,
+    val remoteBaseUrl: String = AppSettingsRepository.DEFAULT_REMOTE_URL,
+    val remoteApiKey: String = "",
+    val discoveredRemoteModels: List<String> = emptyList(),
     val maxContextTokens: Int = 8192,
     val ttsEngineMode: TtsEngineMode = TtsEngineMode.ANDROID,
     val ttsSpeakerId: Int = SherpaVoiceEngine.DEFAULT_JP_SPEAKER_ID,
@@ -95,8 +111,26 @@ class AppSettingsRepository(context: Context) {
         val savedMemoryPath = prefs.getString(KEY_MEMORY_FOLDER_PATH, DEFAULT_MEMORY_FOLDER_PATH)
             ?.trim().orEmpty().ifBlank { DEFAULT_MEMORY_FOLDER_PATH }
 
+        val selectedModelId = prefs.getString(KEY_SELECTED_MODEL_ID, LOCAL_DEFAULT_MODEL_ID)
+            ?.trim().orEmpty().ifBlank { LOCAL_DEFAULT_MODEL_ID }
+
+        val remoteUrl = prefs.getString(KEY_REMOTE_BASE_URL, DEFAULT_REMOTE_URL)
+            ?.trim().orEmpty().ifBlank { DEFAULT_REMOTE_URL }
+
+        val remoteApiKey = prefs.getString(KEY_REMOTE_API_KEY, "")?.trim().orEmpty()
+
+        val discovered = prefs.getString(KEY_DISCOVERED_REMOTE_MODELS, "")
+            .orEmpty()
+            .split("\n")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+
         return AppSettingsData(
             themeMode = theme,
+            selectedModelId = selectedModelId,
+            remoteBaseUrl = remoteUrl,
+            remoteApiKey = remoteApiKey,
+            discoveredRemoteModels = discovered,
             maxContextTokens = prefs.getInt(KEY_MAX_TOKENS, 8192),
             ttsEngineMode = mode,
             ttsSpeakerId = prefs.getInt(KEY_TTS_SPEAKER_ID, SherpaVoiceEngine.DEFAULT_JP_SPEAKER_ID),
@@ -109,6 +143,21 @@ class AppSettingsRepository(context: Context) {
 
     fun saveThemeMode(mode: AppThemeMode) {
         prefs.edit().putString(KEY_THEME_MODE, mode.name).apply()
+    }
+
+    fun saveSelectedModelId(modelId: String) {
+        prefs.edit().putString(KEY_SELECTED_MODEL_ID, modelId).apply()
+    }
+
+    fun saveRemoteConfig(baseUrl: String, apiKey: String) {
+        prefs.edit()
+            .putString(KEY_REMOTE_BASE_URL, baseUrl.trim().trimEnd('/'))
+            .putString(KEY_REMOTE_API_KEY, apiKey.trim())
+            .apply()
+    }
+
+    fun saveDiscoveredRemoteModels(models: List<String>) {
+        prefs.edit().putString(KEY_DISCOVERED_REMOTE_MODELS, models.distinct().joinToString("\n")).apply()
     }
 
     fun saveMaxContextTokens(tokens: Int) {
@@ -144,6 +193,10 @@ class AppSettingsRepository(context: Context) {
     companion object {
         private const val PREFS_NAME = "monolith_prefs"
         private const val KEY_THEME_MODE = "theme_mode"
+        private const val KEY_SELECTED_MODEL_ID = "selected_model_id"
+        private const val KEY_REMOTE_BASE_URL = "remote_base_url"
+        private const val KEY_REMOTE_API_KEY = "remote_api_key"
+        private const val KEY_DISCOVERED_REMOTE_MODELS = "discovered_remote_models"
         private const val KEY_MAX_TOKENS = "max_context_tokens"
         private const val KEY_TTS_ENGINE_MODE = "tts_engine_mode"
         private const val KEY_TTS_SPEAKER_ID = "tts_speaker_id"
@@ -151,10 +204,18 @@ class AppSettingsRepository(context: Context) {
         private const val KEY_SYSTEM_PROMPT = "system_prompt"
         private const val KEY_ENABLED_TOOLS = "enabled_tool_ids"
         private const val KEY_MEMORY_FOLDER_PATH = "memory_folder_path"
+
+        const val LOCAL_DEFAULT_MODEL_ID = "local:default"
+        const val DEFAULT_REMOTE_URL = "http://192.168.1.10:11434"
         const val DEFAULT_MEMORY_FOLDER_PATH = "Documents/MonolithMemory"
 
+        val PRESET_REMOTE_MODELS: List<String> = listOf(
+            "Qwen4-35B-A3B-Enpitsu-JA-v2",
+            "home-lfm3-1.7B"
+        )
+
         val DEFAULT_SYSTEM_PROMPT: String = """
-            あなたは Galaxy 端末上で完全ローカル動作するパーソナルAI「MonolithAgent」です。
+            あなたは Galaxy 端末上で動作するパーソナルAI「MonolithAgent」です。
             - ユーザーには日本語で簡潔かつ的確に返答してください。
             - [VOICE_MODE] が先頭に付いた発話には、読み上げに適した自然な日本語の口語で 1〜3 文以内に短く答えてください。返答に [VOICE_MODE] というタグや記号・箇条書きは絶対に含めないでください。
             - ファイル・フォルダ操作には Termux ではなく有効化された内部ストレージツールを使ってください。

@@ -16,10 +16,13 @@ import com.guenmaru.monolithagent.audio.VoicePipelineController
 import com.guenmaru.monolithagent.audio.VoiceState
 import com.guenmaru.monolithagent.data.AppSettingsRepository
 import com.guenmaru.monolithagent.data.AppThemeMode
+import com.guenmaru.monolithagent.data.LlmModelOption
+import com.guenmaru.monolithagent.data.LlmProvider
 import com.guenmaru.monolithagent.data.SessionRepository
 import com.guenmaru.monolithagent.data.ToolCatalog
 import com.guenmaru.monolithagent.data.TtsEngineMode
 import com.guenmaru.monolithagent.llm.LiteRtLmEngineManager
+import com.guenmaru.monolithagent.llm.RemoteLlmClient
 import com.guenmaru.monolithagent.model.ChatMessage
 import com.guenmaru.monolithagent.model.ChatSession
 import com.guenmaru.monolithagent.model.InteractionMode
@@ -50,6 +53,13 @@ data class MonolithUiState(
     val llmBackend: String = "NONE",
     val supportsVision: Boolean = false,
     val themeMode: AppThemeMode = AppThemeMode.TERMINAL_BLACK,
+    val selectedModelId: String = AppSettingsRepository.LOCAL_DEFAULT_MODEL_ID,
+    val availableModels: List<LlmModelOption> = emptyList(),
+    val remoteBaseUrl: String = AppSettingsRepository.DEFAULT_REMOTE_URL,
+    val remoteApiKey: String = "",
+    val discoveredRemoteModels: List<String> = emptyList(),
+    val remoteConnected: Boolean? = null,
+    val isFetchingRemoteModels: Boolean = false,
     val maxContextTokens: Int = 8192,
     val ttsEngineMode: TtsEngineMode = TtsEngineMode.ANDROID,
     val ttsSpeakerId: Int = SherpaVoiceEngine.DEFAULT_JP_SPEAKER_ID,
@@ -87,6 +97,10 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
     private val _uiState = MutableStateFlow(
         MonolithUiState(
             themeMode = initialSettings.themeMode,
+            selectedModelId = initialSettings.selectedModelId,
+            remoteBaseUrl = initialSettings.remoteBaseUrl,
+            remoteApiKey = initialSettings.remoteApiKey,
+            discoveredRemoteModels = initialSettings.discoveredRemoteModels,
             maxContextTokens = initialSettings.maxContextTokens,
             ttsEngineMode = initialSettings.ttsEngineMode,
             ttsSpeakerId = initialSettings.ttsSpeakerId,
@@ -116,6 +130,56 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+
+    private val remoteLlmClient = RemoteLlmClient(application) { log ->
+        val msgId = activeAssistantMsgId
+        _uiState.update { state ->
+            val updatedMsgs = if (msgId != null) {
+                state.messages.map { m ->
+                    if (m.id == msgId) m.copy(toolLogs = m.toolLogs + log) else m
+                }
+            } else {
+                state.messages
+            }
+            state.copy(recentToolLog = log, messages = updatedMsgs)
+        }
+    }
+
+    private fun buildModelOptions(inv: ModelInventory?, discovered: List<String>): List<LlmModelOption> {
+        val localName = inv?.llmModelFile?.nameWithoutExtension?.ifBlank { "Gemma 4" } ?: "Gemma 4"
+        val list = mutableListOf(
+            LlmModelOption(
+                id = AppSettingsRepository.LOCAL_DEFAULT_MODEL_ID,
+                label = localName,
+                provider = LlmProvider.LOCAL,
+                modelName = localName
+            )
+        )
+        val remoteNames = linkedSetOf<String>()
+        remoteNames.addAll(AppSettingsRepository.PRESET_REMOTE_MODELS)
+        remoteNames.addAll(discovered)
+        for (name in remoteNames) {
+            list += LlmModelOption(
+                id = "remote:$name",
+                label = name,
+                provider = LlmProvider.REMOTE,
+                modelName = name
+            )
+        }
+        return list
+    }
+
+    fun activeModelOption(state: MonolithUiState = _uiState.value): LlmModelOption {
+        return state.availableModels.firstOrNull { it.id == state.selectedModelId }
+            ?: state.availableModels.firstOrNull()
+            ?: LlmModelOption(
+                id = AppSettingsRepository.LOCAL_DEFAULT_MODEL_ID,
+                label = "Gemma 4",
+                provider = LlmProvider.LOCAL,
+                modelName = "Gemma 4"
+            )
+    }
+
     private val voiceEngine = SherpaVoiceEngine()
     private val androidTts = AndroidTtsEngine(application)
     private val voiceController = VoicePipelineController(
@@ -127,6 +191,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         },
         onBargeIn = {
             llmManager.cancelActiveGeneration()
+            remoteLlmClient.cancelActiveRequest()
             activeGenJob?.cancel()
             activeAssistantMsgId = null
             _uiState.update { it.copy(isGenerating = false, statusBanner = "割り込みを検知（Barge-in）") }
@@ -361,11 +426,79 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(themeMode = mode) }
     }
 
+    fun selectModel(option: LlmModelOption) {
+        if (option.id == _uiState.value.selectedModelId) return
+        settingsRepo.saveSelectedModelId(option.id)
+        _uiState.update { state ->
+            val isRemote = option.provider == LlmProvider.REMOTE
+            val ready = if (isRemote) state.remoteBaseUrl.isNotBlank() else llmManager.isReady
+            val backend = if (isRemote) "REMOTE" else llmManager.backendLabel
+            val vision = if (isRemote) true else llmManager.supportsVision
+            val ttsOk = state.androidTtsReady || voiceEngine.isTtsReady
+            val voiceOk = ready && voiceEngine.isVadReady && voiceEngine.isSttReady && ttsOk
+            state.copy(
+                selectedModelId = option.id,
+                llmReady = ready,
+                llmBackend = backend,
+                supportsVision = vision,
+                voiceReady = voiceOk
+            )
+        }
+    }
+
+    fun saveRemoteConfig(baseUrl: String, apiKey: String) {
+        val cleanUrl = baseUrl.trim().trimEnd('/')
+        val cleanKey = apiKey.trim()
+        settingsRepo.saveRemoteConfig(cleanUrl, cleanKey)
+        _uiState.update { state ->
+            val isRemote = activeModelOption(state).provider == LlmProvider.REMOTE
+            state.copy(
+                remoteBaseUrl = cleanUrl,
+                remoteApiKey = cleanKey,
+                llmReady = if (isRemote) cleanUrl.isNotBlank() else state.llmReady
+            )
+        }
+        fetchRemoteModels()
+    }
+
+    fun fetchRemoteModels() {
+        val url = _uiState.value.remoteBaseUrl
+        val key = _uiState.value.remoteApiKey
+        if (url.isBlank()) {
+            _uiState.update { it.copy(remoteConnected = false) }
+            return
+        }
+        _uiState.update { it.copy(isFetchingRemoteModels = true) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = remoteLlmClient.fetchAvailableModels(url, key)
+            res.onSuccess { models ->
+                settingsRepo.saveDiscoveredRemoteModels(models)
+                _uiState.update { state ->
+                    state.copy(
+                        discoveredRemoteModels = models,
+                        availableModels = buildModelOptions(state.inventory, models),
+                        remoteConnected = true,
+                        isFetchingRemoteModels = false
+                    )
+                }
+            }.onFailure {
+                _uiState.update { state ->
+                    state.copy(
+                        remoteConnected = false,
+                        isFetchingRemoteModels = false
+                    )
+                }
+            }
+        }
+    }
+
     fun setMaxContextTokens(tokens: Int) {
         if (tokens == _uiState.value.maxContextTokens) return
         settingsRepo.saveMaxContextTokens(tokens)
         _uiState.update { it.copy(maxContextTokens = tokens) }
-        refreshAndInitializeModels()
+        if (activeModelOption().provider == LlmProvider.LOCAL) {
+            refreshAndInitializeModels()
+        }
     }
 
     fun setTtsEngineMode(mode: TtsEngineMode) {
@@ -535,7 +668,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             val targetTokens = stateSnap.maxContextTokens
             _uiState.update { it.copy(isInitializing = true, statusBanner = "端末内モデルを確認中...") }
             val inv = ModelPaths.scan(getApplication())
-            _uiState.update { it.copy(inventory = inv) }
+            _uiState.update { it.copy(inventory = inv, availableModels = buildModelOptions(inv, it.discoveredRemoteModels)) }
 
             var llmOk = false
             var backend = "NONE"
@@ -577,14 +710,19 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 banner = "モデルを配置してください"
             }
 
-            _uiState.update {
-                it.copy(
+            _uiState.update { state ->
+                val isRemote = activeModelOption(state).provider == LlmProvider.REMOTE
+                val finalReady = if (isRemote) state.remoteBaseUrl.isNotBlank() else llmOk
+                val finalBackend = if (isRemote) "REMOTE" else backend
+                val finalVision = if (isRemote) true else visionOk
+                val finalVoiceOk = finalReady && voiceEngine.isVadReady && voiceEngine.isSttReady && ttsOk
+                state.copy(
                     isInitializing = false,
-                    llmReady = llmOk,
-                    llmBackend = backend,
-                    supportsVision = visionOk,
-                    voiceReady = voiceOk,
-                    statusBanner = banner
+                    llmReady = finalReady,
+                    llmBackend = finalBackend,
+                    supportsVision = finalVision,
+                    voiceReady = finalVoiceOk,
+                    statusBanner = if (isRemote) "" else banner
                 )
             }
         }
@@ -893,28 +1031,53 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         val voiceEpoch = voiceController.markGenerationStarted()
         val chunker = SentenceChunker()
 
+        val selectedOpt = activeModelOption(stateNow)
+        val priorHistory = stateNow.messages.drop(stateNow.compactedCount.coerceIn(0, stateNow.messages.size))
+
         activeGenJob = viewModelScope.launch(Dispatchers.Default) {
-            val result = llmManager.streamReply(
-                userText = llmPrompt,
-                mode = mode,
-                imageFilePath = imagePathForLlm,
-                onThoughtDelta = { delta ->
-                    updateAssistantMessage(assistantMsg.id) { msg ->
-                        msg.copy(thought = msg.thought + delta)
-                    }
-                },
-                onTextDelta = { delta ->
-                    updateAssistantMessage(assistantMsg.id) { msg ->
-                        val combined = (msg.text + delta).replace(Regex("^\\[VOICE_MODE\\]\\s*"), "")
-                        msg.copy(text = combined)
-                    }
-                    if (voiceController.isRunning) {
-                        for (clause in chunker.append(delta)) {
-                            voiceController.enqueueSpeechClause(voiceEpoch, clause)
-                        }
+            val onThought: (String) -> Unit = { delta ->
+                updateAssistantMessage(assistantMsg.id) { msg ->
+                    msg.copy(thought = msg.thought + delta)
+                }
+            }
+            val onText: (String) -> Unit = { delta ->
+                updateAssistantMessage(assistantMsg.id) { msg ->
+                    val combined = (msg.text + delta).replace(Regex("^\\[VOICE_MODE\\]\\s*"), "")
+                    msg.copy(text = combined)
+                }
+                if (voiceController.isRunning) {
+                    for (clause in chunker.append(delta)) {
+                        voiceController.enqueueSpeechClause(voiceEpoch, clause)
                     }
                 }
-            )
+            }
+
+            val result = if (selectedOpt.provider == LlmProvider.REMOTE) {
+                remoteLlmClient.streamReply(
+                    baseUrl = stateNow.remoteBaseUrl,
+                    apiKey = stateNow.remoteApiKey,
+                    modelName = selectedOpt.modelName,
+                    systemPrompt = stateNow.systemPrompt,
+                    memoryFolderPath = stateNow.memoryFolderPath,
+                    compactedSummary = stateNow.compactedSummary,
+                    history = priorHistory,
+                    userText = llmPrompt,
+                    mode = mode,
+                    maxContextTokens = stateNow.maxContextTokens,
+                    enabledToolIds = stateNow.enabledToolIds,
+                    imageFilePath = imagePathForLlm,
+                    onThoughtDelta = onThought,
+                    onTextDelta = onText
+                )
+            } else {
+                llmManager.streamReply(
+                    userText = llmPrompt,
+                    mode = mode,
+                    imageFilePath = imagePathForLlm,
+                    onThoughtDelta = onThought,
+                    onTextDelta = onText
+                )
+            }
 
             if (voiceController.isRunning) {
                 chunker.flush()?.let { tail ->
@@ -996,16 +1159,29 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         val newCompactedCount = state.messages.size - remainingTail.size
 
         _uiState.update { it.copy(isCompacting = true, statusBanner = "圧縮中...") }
+        val selectedOpt = activeModelOption(state)
         viewModelScope.launch(Dispatchers.Default) {
-            val res = llmManager.summarizeForCompaction(toCompact, state.compactedSummary)
-            res.onSuccess { summary ->
-                llmManager.resetConversation(
-                    history = remainingTail,
-                    systemPrompt = _uiState.value.systemPrompt,
-                    enabledToolIds = _uiState.value.enabledToolIds,
-                    memoryFolderPath = _uiState.value.memoryFolderPath,
-                    compactedSummary = summary
+            val res = if (selectedOpt.provider == LlmProvider.REMOTE) {
+                remoteLlmClient.summarizeForCompaction(
+                    baseUrl = state.remoteBaseUrl,
+                    apiKey = state.remoteApiKey,
+                    modelName = selectedOpt.modelName,
+                    messagesToCompact = toCompact,
+                    previousSummary = state.compactedSummary
                 )
+            } else {
+                llmManager.summarizeForCompaction(toCompact, state.compactedSummary)
+            }
+            res.onSuccess { summary ->
+                if (llmManager.isReady) {
+                    llmManager.resetConversation(
+                        history = remainingTail,
+                        systemPrompt = _uiState.value.systemPrompt,
+                        enabledToolIds = _uiState.value.enabledToolIds,
+                        memoryFolderPath = _uiState.value.memoryFolderPath,
+                        compactedSummary = summary
+                    )
+                }
                 _uiState.update {
                     it.copy(
                         compactedSummary = summary,
@@ -1028,6 +1204,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
 
     fun stopGeneration() {
         llmManager.cancelActiveGeneration()
+        remoteLlmClient.cancelActiveRequest()
         voiceController.interruptOutput()
         activeGenJob?.cancel()
         activeAssistantMsgId = null

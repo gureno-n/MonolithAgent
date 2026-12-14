@@ -45,6 +45,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -112,6 +113,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.guenmaru.monolithagent.R
 import com.guenmaru.monolithagent.audio.VoiceState
+import com.guenmaru.monolithagent.data.LlmModelOption
+import com.guenmaru.monolithagent.data.LlmProvider
 import com.guenmaru.monolithagent.data.ToolCatalog
 import com.guenmaru.monolithagent.data.TtsEngineMode
 import com.guenmaru.monolithagent.model.ChatMessage
@@ -261,6 +264,8 @@ private fun MonolithScreenContent(
             onToggleScheduledTask = { id, on -> viewModel.toggleScheduledTask(id, on) },
             onDeleteScheduledTask = { viewModel.deleteScheduledTask(it) },
             onRunScheduledTaskNow = { viewModel.runScheduledTaskNow(it) },
+            onSaveRemoteConfig = { url, key -> viewModel.saveRemoteConfig(url, key) },
+            onFetchRemoteModels = { viewModel.fetchRemoteModels() },
             onRequestAllFilesAccess = onRequestAllFilesAccess,
             onRescanModels = { viewModel.refreshAndInitializeModels() }
         )
@@ -345,8 +350,15 @@ private fun MonolithScreenContent(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    val activeModel = state.availableModels.firstOrNull { it.id == state.selectedModelId }
+                    val llmChipLabel = if (activeModel?.provider == LlmProvider.REMOTE) {
+                        val shortName = activeModel.modelName.substringAfterLast("/").take(16)
+                        "REMOTE:$shortName(${state.maxContextTokens / 1024}K)"
+                    } else {
+                        "LLM:${state.llmBackend}(${state.maxContextTokens / 1024}K)"
+                    }
                     StatusBadge(
-                        label = "LLM:${state.llmBackend}(${state.maxContextTokens / 1024}K)",
+                        label = llmChipLabel,
                         ok = state.llmReady,
                         onClick = { viewModel.setShowSetupDialog(true) }
                     )
@@ -368,7 +380,7 @@ private fun MonolithScreenContent(
                     StatusBadge(
                         label = ttsLabel,
                         ok = ttsOk,
-                        onClick = { viewModel.setShowSetupDialog(true) }
+                        onClick = { viewModel.setShowSettingsScreen(true) }
                     )
                     StatusBadge(
                         label = "TOOLS:${state.enabledToolIds.size}",
@@ -591,9 +603,9 @@ private fun MonolithScreenContent(
     // Quick Settings Popup
     if (state.showSetupDialog) {
         QuickSetupDialog(
+            availableModels = state.availableModels,
+            selectedModelId = state.selectedModelId,
             maxContextTokens = state.maxContextTokens,
-            ttsEngineMode = state.ttsEngineMode,
-            ttsSpeakerId = state.ttsSpeakerId,
             hasAllFilesAccess = hasAllFilesAccess,
             canShare = state.messages.isNotEmpty(),
             onNewSession = {
@@ -606,10 +618,8 @@ private fun MonolithScreenContent(
                 shareText(context, "MonolithAgent Log: ${state.activeSessionTitle}", md)
                 viewModel.setShowSetupDialog(false)
             },
+            onSelectModel = { viewModel.selectModel(it) },
             onSelectContextTokens = { viewModel.setMaxContextTokens(it) },
-            onSelectTtsEngineMode = { viewModel.setTtsEngineMode(it) },
-            onSelectSpeakerId = { viewModel.setTtsSpeakerId(it) },
-            onTestSpeakTts = { viewModel.testSpeakTts() },
             onRequestAllFilesAccess = onRequestAllFilesAccess,
             onRescan = { viewModel.refreshAndInitializeModels() },
             onOpenFullSettings = { viewModel.setShowSettingsScreen(true) },
@@ -1106,31 +1116,29 @@ private fun EditUserMessageDialog(
 
 @Composable
 private fun QuickSetupDialog(
+    availableModels: List<LlmModelOption>,
+    selectedModelId: String,
     maxContextTokens: Int,
-    ttsEngineMode: TtsEngineMode,
-    ttsSpeakerId: Int,
     hasAllFilesAccess: Boolean,
     canShare: Boolean,
     onNewSession: () -> Unit,
     onShareSession: () -> Unit,
+    onSelectModel: (LlmModelOption) -> Unit,
     onSelectContextTokens: (Int) -> Unit,
-    onSelectTtsEngineMode: (TtsEngineMode) -> Unit,
-    onSelectSpeakerId: (Int) -> Unit,
-    onTestSpeakTts: () -> Unit,
     onRequestAllFilesAccess: () -> Unit,
     onRescan: () -> Unit,
     onOpenFullSettings: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val colors = LocalMonolithColors.current
-    val contextChoices = listOf(4096 to "4K", 8192 to "8K", 16384 to "16K")
-    val jpSpeakers = listOf(
-        37 to "alpha",
-        38 to "gon",
-        39 to "nezumi",
-        40 to "tebu",
-        41 to "kumo"
-    )
+    val selectedModel = availableModels.firstOrNull { it.id == selectedModelId } ?: availableModels.firstOrNull()
+    val isRemote = selectedModel?.provider == LlmProvider.REMOTE
+    val contextChoices = if (isRemote) {
+        listOf(8192 to "8K", 16384 to "16K", 32768 to "32K", 65536 to "64K")
+    } else {
+        listOf(4096 to "4K", 8192 to "8K", 16384 to "16K")
+    }
+    var modelMenuExpanded by remember { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1183,6 +1191,115 @@ private fun QuickSetupDialog(
                     }
                 }
 
+                // Model Selector Dropdown
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(colors.card)
+                        .border(1.dp, colors.border, RoundedCornerShape(8.dp))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text("モデル", color = colors.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(colors.bg)
+                                .border(1.dp, colors.accentPrimary.copy(alpha = 0.6f), RoundedCornerShape(6.dp))
+                                .clickable { modelMenuExpanded = true }
+                                .padding(horizontal = 10.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            val tagColor = if (isRemote) colors.accentSecondary else colors.accentPrimary
+                            Text(
+                                text = if (isRemote) "REMOTE" else "LOCAL",
+                                color = tagColor,
+                                fontSize = 9.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(tagColor.copy(alpha = 0.14f))
+                                    .padding(horizontal = 5.dp, vertical = 2.dp)
+                            )
+                            Text(
+                                text = selectedModel?.label ?: "Gemma 4",
+                                color = colors.textPrimary,
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Icon(
+                                imageVector = Icons.Default.ArrowDropDown,
+                                contentDescription = "選択",
+                                tint = colors.textSecondary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+
+                        DropdownMenu(
+                            expanded = modelMenuExpanded,
+                            onDismissRequest = { modelMenuExpanded = false },
+                            modifier = Modifier.background(colors.surface)
+                        ) {
+                            for (option in availableModels) {
+                                val optionRemote = option.provider == LlmProvider.REMOTE
+                                val optionSelected = option.id == selectedModelId
+                                val optionTagColor = if (optionRemote) colors.accentSecondary else colors.accentPrimary
+                                DropdownMenuItem(
+                                    text = {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Text(
+                                                text = if (optionRemote) "REMOTE" else "LOCAL",
+                                                color = optionTagColor,
+                                                fontSize = 9.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(4.dp))
+                                                    .background(optionTagColor.copy(alpha = 0.14f))
+                                                    .padding(horizontal = 5.dp, vertical = 2.dp)
+                                            )
+                                            Text(
+                                                text = option.label,
+                                                color = if (optionSelected) colors.accentPrimary else colors.textPrimary,
+                                                fontSize = 12.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontWeight = if (optionSelected) FontWeight.Bold else FontWeight.Normal,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    },
+                                    trailingIcon = if (optionSelected) {
+                                        {
+                                            Icon(
+                                                Icons.Default.Check,
+                                                contentDescription = null,
+                                                tint = colors.accentPrimary,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    } else null,
+                                    onClick = {
+                                        modelMenuExpanded = false
+                                        onSelectModel(option)
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+
                 // Context Window Selector
                 Column(
                     modifier = Modifier
@@ -1213,61 +1330,6 @@ private fun QuickSetupDialog(
                                 Text(label, color = if (selected) colors.accentPrimary else colors.textSecondary, fontSize = 12.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
                             }
                         }
-                    }
-                }
-
-                // TTS Engine & Speaker Selector
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(colors.card)
-                        .border(1.dp, colors.border, RoundedCornerShape(8.dp))
-                        .padding(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text("TTS", color = colors.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        for (mode in TtsEngineMode.entries) {
-                            val selected = ttsEngineMode == mode
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(if (selected) colors.voiceBarBg else colors.bg)
-                                    .border(1.dp, if (selected) colors.accentSecondary else colors.border, RoundedCornerShape(6.dp))
-                                    .clickable { onSelectTtsEngineMode(mode) }
-                                    .padding(vertical = 8.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(mode.label, color = if (selected) colors.accentSecondary else colors.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                            }
-                        }
-                    }
-                    if (ttsEngineMode == TtsEngineMode.KOKORO) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            for ((sid, label) in jpSpeakers) {
-                                val selected = ttsSpeakerId == sid
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(if (selected) colors.voiceBarBg else colors.bg)
-                                        .border(1.dp, if (selected) colors.accentSecondary else colors.border, RoundedCornerShape(6.dp))
-                                        .clickable { onSelectSpeakerId(sid) }
-                                        .padding(horizontal = 8.dp, vertical = 6.dp)
-                                ) {
-                                    Text("$sid:$label", color = if (selected) colors.accentSecondary else colors.textSecondary, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
-                                }
-                            }
-                        }
-                    }
-                    TextButton(onClick = onTestSpeakTts, contentPadding = PaddingValues(0.dp)) {
-                        Text("テスト", color = colors.accentSecondary, fontSize = 11.sp)
                     }
                 }
 

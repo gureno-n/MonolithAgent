@@ -41,6 +41,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -68,9 +69,11 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.guenmaru.monolithagent.data.AppThemeMode
+import com.guenmaru.monolithagent.data.LlmProvider
 import com.guenmaru.monolithagent.data.ToolCatalog
 import com.guenmaru.monolithagent.data.TtsEngineMode
 import com.guenmaru.monolithagent.schedule.ScheduledTask
@@ -98,12 +101,17 @@ fun SettingsScreen(
     onToggleScheduledTask: (String, Boolean) -> Unit,
     onDeleteScheduledTask: (String) -> Unit,
     onRunScheduledTaskNow: (String) -> Unit,
+    onSaveRemoteConfig: (String, String) -> Unit,
+    onFetchRemoteModels: () -> Unit,
     onRequestAllFilesAccess: () -> Unit,
     onRescanModels: () -> Unit
 ) {
     val colors = LocalMonolithColors.current
     var promptDraft by remember(state.systemPrompt) { mutableStateOf(state.systemPrompt) }
     var memoryPathDraft by remember(state.memoryFolderPath) { mutableStateOf(state.memoryFolderPath) }
+    var remoteUrlDraft by remember(state.remoteBaseUrl) { mutableStateOf(state.remoteBaseUrl) }
+    var remoteApiKeyDraft by remember(state.remoteApiKey) { mutableStateOf(state.remoteApiKey) }
+    val isRemoteModel = state.availableModels.firstOrNull { it.id == state.selectedModelId }?.provider == LlmProvider.REMOTE
     var showAddScheduleDialog by remember { mutableStateOf(false) }
 
     val promptTokens = remember(promptDraft) { ToolCatalog.estimateTextTokens(promptDraft) }
@@ -208,7 +216,11 @@ fun SettingsScreen(
 
                 // 2. Context & Usage Graph
                 SettingsSectionCard(title = "コンテキスト") {
-                    val contextChoices = listOf(4096 to "4K", 8192 to "8K", 16384 to "16K")
+                    val contextChoices = if (isRemoteModel) {
+                        listOf(8192 to "8K", 16384 to "16K", 32768 to "32K", 65536 to "64K")
+                    } else {
+                        listOf(4096 to "4K", 8192 to "8K", 16384 to "16K")
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -248,6 +260,122 @@ fun SettingsScreen(
                             Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(15.dp), tint = colors.accentPrimary)
                             Spacer(Modifier.width(5.dp))
                             Text("再読込", color = colors.accentPrimary, fontSize = 12.sp)
+                        }
+                    }
+                }
+
+                // Remote LLM (Ollama / OpenAI-compatible)
+                SettingsSectionCard(title = "Remote") {
+                    val connColor = when (state.remoteConnected) {
+                        true -> colors.accentSecondary
+                        false -> colors.accentDanger
+                        null -> colors.border
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(connColor)
+                        )
+                        OutlinedTextField(
+                            value = remoteUrlDraft,
+                            onValueChange = { remoteUrlDraft = it },
+                            singleLine = true,
+                            placeholder = {
+                                Text(
+                                    "http://192.168.1.10:11434",
+                                    color = colors.textSecondary.copy(alpha = 0.5f),
+                                    fontSize = 12.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            },
+                            modifier = Modifier.weight(1f),
+                            textStyle = androidx.compose.ui.text.TextStyle(
+                                color = colors.textPrimary,
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace
+                            ),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = colors.accentPrimary,
+                                unfocusedBorderColor = colors.border,
+                                cursorColor = colors.accentPrimary
+                            ),
+                            shape = RoundedCornerShape(8.dp)
+                        )
+                    }
+                    OutlinedTextField(
+                        value = remoteApiKeyDraft,
+                        onValueChange = { remoteApiKeyDraft = it },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        placeholder = {
+                            Text(
+                                "API Key",
+                                color = colors.textSecondary.copy(alpha = 0.5f),
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        textStyle = androidx.compose.ui.text.TextStyle(
+                            color = colors.textPrimary,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace
+                        ),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = colors.accentPrimary,
+                            unfocusedBorderColor = colors.border,
+                            cursorColor = colors.accentPrimary
+                        ),
+                        shape = RoundedCornerShape(8.dp)
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Button(
+                            onClick = { onSaveRemoteConfig(remoteUrlDraft, remoteApiKeyDraft) },
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.accentPrimary,
+                                contentColor = colors.bg
+                            ),
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Text("保存", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                        OutlinedButton(
+                            enabled = !state.isFetchingRemoteModels,
+                            onClick = {
+                                onSaveRemoteConfig(remoteUrlDraft, remoteApiKeyDraft)
+                                onFetchRemoteModels()
+                            },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            if (state.isFetchingRemoteModels) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp,
+                                    color = colors.accentSecondary
+                                )
+                            } else {
+                                Icon(
+                                    Icons.Default.Refresh,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp),
+                                    tint = colors.accentSecondary
+                                )
+                                Spacer(Modifier.width(5.dp))
+                                val countSuffix = if (state.discoveredRemoteModels.isNotEmpty()) " (${state.discoveredRemoteModels.size})" else ""
+                                Text("取得$countSuffix", color = colors.accentSecondary, fontSize = 12.sp)
+                            }
                         }
                     }
                 }
