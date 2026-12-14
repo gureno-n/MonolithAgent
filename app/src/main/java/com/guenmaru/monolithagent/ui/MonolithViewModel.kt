@@ -860,20 +860,11 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 banner = "Gemma 4 (.litertlm) 未配置"
             }
 
-            val needVoiceInit = !voiceEngine.isVadReady || !voiceEngine.isSttReady
-            val wantKokoro = stateSnap.ttsEngineMode == TtsEngineMode.KOKORO
-            if (needVoiceInit) {
-                runCatching {
-                    voiceEngine.initialize(inv, loadTts = wantKokoro)
-                }.onFailure { err ->
-                    if (banner.isEmpty()) banner = "音声エンジン初期化エラー: ${err.message}"
-                }
-            } else if (wantKokoro && !voiceEngine.isTtsReady) {
-                runCatching { voiceEngine.ensureTtsLoaded(inv) }
-            }
+            // Keep Sherpa-ONNX (VAD/STT/Kokoro ~250-600MB) lazy-loaded until voice input or live mode is used
+            val voiceFilesPresent = inv.isVadReady && inv.isSttReady
 
             val ttsOk = androidTts.isReady || voiceEngine.isTtsReady
-            val voiceOk = llmOk && voiceEngine.isVadReady && voiceEngine.isSttReady && ttsOk
+            val voiceOk = llmOk && voiceFilesPresent && ttsOk
             if (banner.isEmpty() && !llmOk) {
                 banner = "モデルを配置してください"
             }
@@ -883,7 +874,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 val finalReady = if (isRemote) state.remoteBaseUrl.isNotBlank() else llmOk
                 val finalBackend = if (isRemote) "REMOTE" else backend
                 val finalVision = if (isRemote) true else visionOk
-                val finalVoiceOk = finalReady && voiceEngine.isVadReady && voiceEngine.isSttReady && ttsOk
+                val finalVoiceOk = finalReady && voiceFilesPresent && ttsOk
                 state.copy(
                     isInitializing = false,
                     llmReady = finalReady,
@@ -1249,9 +1240,8 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             val onText: (String) -> Unit = { delta ->
                 synchronized(streamLock) { pendingTextBuf.append(delta) }
                 flushStreamBuffers(force = false)
-                flushStreamBuffers(force = true)
 
-            if (voiceController.isRunning) {
+                if (voiceController.isRunning) {
                     for (clause in chunker.append(delta)) {
                         voiceController.enqueueSpeechClause(voiceEpoch, clause)
                     }
@@ -1298,6 +1288,8 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     onTextDelta = onText
                 )
             }
+
+            flushStreamBuffers(force = true)
 
             if (voiceController.isRunning) {
                 chunker.flush()?.let { tail ->
@@ -1359,7 +1351,8 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         voiceController.stop()
             _uiState.update { it.copy(isVoiceModeActive = false, voiceState = VoiceState.IDLE) }
         }
-        if (!voiceEngine.isVadReady || !voiceEngine.isSttReady) {
+        val inv = _uiState.value.inventory
+        if (inv == null || !inv.isVadReady || !inv.isSttReady) {
             _uiState.update {
                 it.copy(
                     showSetupDialog = true,
@@ -1368,20 +1361,36 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             }
             return
         }
-        val started = voiceController.startDictation(
-            onStatusChanged = { st ->
-                _uiState.update { it.copy(dictationStatus = st) }
-            },
-            onResult = { text ->
-                val cur = _draftText.value
-                val next = if (cur.isBlank()) text else "$cur $text"
-                updateDraftText(next)
-            },
-            onFinished = {
-                _uiState.update { it.copy(isDictating = false, dictationStatus = "") }
+        val startAction = {
+            val started = voiceController.startDictation(
+                onStatusChanged = { st ->
+                    _uiState.update { it.copy(dictationStatus = st) }
+                },
+                onResult = { text ->
+                    val cur = _draftText.value
+                    val next = if (cur.isBlank()) text else "$cur $text"
+                    updateDraftText(next)
+                },
+                onFinished = {
+                    _uiState.update { it.copy(isDictating = false, dictationStatus = "") }
+                }
+            )
+            _uiState.update { it.copy(isDictating = started, dictationStatus = if (started) it.dictationStatus else "") }
+        }
+        if (!voiceEngine.isVadReady || !voiceEngine.isSttReady) {
+            _uiState.update { it.copy(isDictating = true, dictationStatus = "音声モデル読込中...") }
+            viewModelScope.launch(Dispatchers.IO) {
+                val wantKokoro = _uiState.value.ttsEngineMode == TtsEngineMode.KOKORO
+                val ok = runCatching { voiceEngine.initialize(inv, loadTts = wantKokoro) }.isSuccess
+                if (ok && voiceEngine.isVadReady && voiceEngine.isSttReady) {
+                    startAction()
+                } else {
+                    _uiState.update { it.copy(isDictating = false, dictationStatus = "", statusBanner = "音声エンジン読込失敗") }
+                }
             }
-        )
-        _uiState.update { it.copy(isDictating = started) }
+        } else {
+            startAction()
+        }
     }
 
     fun toggleVoiceMode(hasAudioPermission: Boolean) {
@@ -1404,7 +1413,8 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 )
             }
         } else {
-            if (!voiceEngine.isVadReady || !voiceEngine.isSttReady) {
+            val inv = _uiState.value.inventory
+            if (inv == null || !inv.isVadReady || !inv.isSttReady) {
                 _uiState.update {
                     it.copy(
                         showSetupDialog = true,
@@ -1413,12 +1423,31 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 }
                 return
             }
-            val started = voiceController.start(currentlyGenerating = _uiState.value.isGenerating)
-            _uiState.update {
-                it.copy(
-                    isVoiceModeActive = started,
-                    statusBanner = if (started) "" else "音声パイプライン開始失敗"
-                )
+            if (!voiceEngine.isVadReady || !voiceEngine.isSttReady) {
+                _uiState.update { it.copy(statusBanner = "音声モデル読込中...") }
+                viewModelScope.launch(Dispatchers.IO) {
+                    val wantKokoro = _uiState.value.ttsEngineMode == TtsEngineMode.KOKORO
+                    val ok = runCatching { voiceEngine.initialize(inv, loadTts = wantKokoro) }.isSuccess
+                    if (ok && voiceEngine.isVadReady && voiceEngine.isSttReady) {
+                        val started = voiceController.start(currentlyGenerating = _uiState.value.isGenerating)
+                        _uiState.update {
+                            it.copy(
+                                isVoiceModeActive = started,
+                                statusBanner = if (started) "" else "音声パイプライン開始失敗"
+                            )
+                        }
+                    } else {
+                        _uiState.update { it.copy(statusBanner = "音声エンジン読込失敗") }
+                    }
+                }
+            } else {
+                val started = voiceController.start(currentlyGenerating = _uiState.value.isGenerating)
+                _uiState.update {
+                    it.copy(
+                        isVoiceModeActive = started,
+                        statusBanner = if (started) "" else "音声パイプライン開始失敗"
+                    )
+                }
             }
         }
     }
@@ -1577,6 +1606,17 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         }
         viewModelScope.launch(Dispatchers.IO) {
             sessionRepo.save(updated)
+        }
+    }
+
+    fun releaseVoiceEngineIfIdle() {
+        val state = _uiState.value
+        if (!state.isVoiceModeActive && !state.isDictating && !voiceController.isRunning && !voiceController.isDictating) {
+            if (voiceEngine.isVadReady || voiceEngine.isSttReady || voiceEngine.isTtsReady) {
+                viewModelScope.launch(Dispatchers.IO) {
+                    runCatching { voiceEngine.release() }
+                }
+            }
         }
     }
 

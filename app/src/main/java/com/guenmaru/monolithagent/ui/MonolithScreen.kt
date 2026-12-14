@@ -221,13 +221,17 @@ private fun MonolithScreenContent(
     val promptTokens = remember(state.systemPrompt) { ToolCatalog.estimateTextTokens(state.systemPrompt) + 45 }
     val toolsTokens = remember(state.enabledToolIds) { ToolCatalog.estimateToolsTokens(state.enabledToolIds) }
     val safeCompactedCount = state.compactedCount.coerceIn(0, state.messages.size)
-    val uncompactedMessages = remember(state.messages, safeCompactedCount) {
-        state.messages.drop(safeCompactedCount)
-    }
-    val chatTokens = remember(uncompactedMessages, state.compactedSummary, state.compactedBlocks) {
+    val chatTokens = remember(
+        state.messages.size,
+        state.isGenerating,
+        safeCompactedCount,
+        state.compactedSummary,
+        state.compactedBlocks
+    ) {
+        val uncompacted = state.messages.drop(safeCompactedCount)
         val summaryTok = ToolCatalog.estimateTextTokens(state.compactedSummary) +
             state.compactedBlocks.sumOf { ToolCatalog.estimateTextTokens(it) }
-        val msgTok = uncompactedMessages.sumOf { m ->
+        val msgTok = uncompacted.sumOf { m ->
             ToolCatalog.estimateTextTokens(m.text) +
                 (if (m.thought.isNotBlank()) ToolCatalog.estimateTextTokens(m.thought) / 2 else 0) +
                 (if (m.isImageAttachment) 256 else 0)
@@ -569,7 +573,7 @@ private fun MonolithScreenContent(
             compactedSummary = state.compactedSummary,
             compactedBlocks = state.compactedBlocks,
             isCompacting = state.isCompacting,
-            canCompact = state.llmReady && !state.isGenerating && !state.isCompacting && uncompactedMessages.size >= 2,
+            canCompact = state.llmReady && !state.isGenerating && !state.isCompacting && (state.messages.size - safeCompactedCount) >= 2,
             onCompact = { viewModel.compactContext() },
             onDismiss = { showContextDialog = false }
         )
