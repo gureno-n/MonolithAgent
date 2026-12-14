@@ -432,8 +432,8 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
     fun selectModel(option: LlmModelOption) {
         if (option.id == _uiState.value.selectedModelId) return
         settingsRepo.saveSelectedModelId(option.id)
+        val isRemote = option.provider == LlmProvider.REMOTE
         _uiState.update { state ->
-            val isRemote = option.provider == LlmProvider.REMOTE
             val ready = if (isRemote) state.remoteBaseUrl.isNotBlank() else llmManager.isReady
             val backend = if (isRemote) "REMOTE" else llmManager.backendLabel
             val vision = if (isRemote) true else llmManager.supportsVision
@@ -446,6 +446,15 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 supportsVision = vision,
                 voiceReady = voiceOk
             )
+        }
+        if (isRemote) {
+            if (llmManager.isReady) {
+                viewModelScope.launch(Dispatchers.IO) {
+                    runCatching { llmManager.releaseEngine() }
+                }
+            }
+        } else if (!llmManager.isReady) {
+            refreshAndInitializeModels()
         }
     }
 
@@ -696,7 +705,15 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             var visionOk = false
             var banner = ""
 
-            if (inv.isLlmReady) {
+            val isRemoteSelected = activeModelOption(_uiState.value).provider == LlmProvider.REMOTE
+            if (isRemoteSelected) {
+                if (llmManager.isReady) {
+                    runCatching { llmManager.releaseEngine() }
+                }
+                llmOk = stateSnap.remoteBaseUrl.isNotBlank()
+                backend = "REMOTE"
+                visionOk = true
+            } else if (inv.isLlmReady) {
                 _uiState.update { it.copy(statusBanner = "LiteRT-LM (${targetTokens / 1024}K) 初期化中...") }
                 val res = llmManager.initialize(
                     modelFile = inv.llmModelFile!!,
@@ -1064,17 +1081,43 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
 
         activeGenJob = viewModelScope.launch(Dispatchers.Default) {
             try {
-            val onThought: (String) -> Unit = { delta ->
+            val streamLock = Any()
+            val pendingThoughtBuf = StringBuilder()
+            val pendingTextBuf = StringBuilder()
+            var lastFlushMs = 0L
+
+            fun flushStreamBuffers(force: Boolean = false) {
+                val now = System.currentTimeMillis()
+                val thoughtChunk: String
+                val textChunk: String
+                synchronized(streamLock) {
+                    if (!force && now - lastFlushMs < 45L) return
+                    if (pendingThoughtBuf.isEmpty() && pendingTextBuf.isEmpty()) return
+                    thoughtChunk = pendingThoughtBuf.toString()
+                    textChunk = pendingTextBuf.toString()
+                    pendingThoughtBuf.setLength(0)
+                    pendingTextBuf.setLength(0)
+                    lastFlushMs = now
+                }
                 updateAssistantMessage(assistantMsg.id) { msg ->
-                    msg.copy(thought = msg.thought + delta)
+                    val nextThought = if (thoughtChunk.isNotEmpty()) msg.thought + thoughtChunk else msg.thought
+                    val nextText = if (textChunk.isNotEmpty()) {
+                        (msg.text + textChunk).replace(Regex("^\\[VOICE_MODE\\]\\s*"), "")
+                    } else msg.text
+                    msg.copy(thought = nextThought, text = nextText)
                 }
             }
+
+            val onThought: (String) -> Unit = { delta ->
+                synchronized(streamLock) { pendingThoughtBuf.append(delta) }
+                flushStreamBuffers(force = false)
+            }
             val onText: (String) -> Unit = { delta ->
-                updateAssistantMessage(assistantMsg.id) { msg ->
-                    val combined = (msg.text + delta).replace(Regex("^\\[VOICE_MODE\\]\\s*"), "")
-                    msg.copy(text = combined)
-                }
-                if (voiceController.isRunning) {
+                synchronized(streamLock) { pendingTextBuf.append(delta) }
+                flushStreamBuffers(force = false)
+                flushStreamBuffers(force = true)
+
+            if (voiceController.isRunning) {
                     for (clause in chunker.append(delta)) {
                         voiceController.enqueueSpeechClause(voiceEpoch, clause)
                     }

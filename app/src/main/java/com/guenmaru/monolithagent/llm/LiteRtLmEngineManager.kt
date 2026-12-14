@@ -354,6 +354,12 @@ class LiteRtLmEngineManager(
         runCatching { conversation?.cancelProcess() }
     }
 
+    suspend fun releaseEngine() = withContext(dispatcher) {
+        if (!isClosed.get()) {
+            closeInternal()
+        }
+    }
+
     suspend fun close() = withContext(dispatcher) {
         if (isClosed.compareAndSet(false, true)) {
             closeInternal()
