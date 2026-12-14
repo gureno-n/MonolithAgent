@@ -1242,6 +1242,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     maxContextTokens = stateNow.maxContextTokens,
                     enabledToolIds = stateNow.enabledToolIds,
                     imageFilePath = imagePathForLlm,
+                    autoCompactEnabled = stateNow.autoCompactEnabled,
                     onStatusChanged = { st ->
                         updateAssistantMessage(assistantMsg.id) { msg ->
                             if (msg.text.isBlank()) msg.copy(statusText = st) else msg

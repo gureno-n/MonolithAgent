@@ -3,6 +3,7 @@ package com.guenmaru.monolithagent.llm
 import android.content.Context
 import android.util.Base64
 import com.guenmaru.monolithagent.data.AppSettingsRepository
+import com.guenmaru.monolithagent.data.ToolCatalog
 import com.guenmaru.monolithagent.model.ChatMessage
 import com.guenmaru.monolithagent.model.InteractionMode
 import com.guenmaru.monolithagent.model.MessageRole
@@ -115,6 +116,7 @@ class RemoteLlmClient(
         maxContextTokens: Int,
         enabledToolIds: Set<String>,
         imageFilePath: String? = null,
+        autoCompactEnabled: Boolean = true,
         onStatusChanged: (String) -> Unit = {},
         onThoughtDelta: (String) -> Unit,
         onTextDelta: (String) -> Unit
@@ -151,6 +153,8 @@ class RemoteLlmClient(
                     history = history,
                     userText = promptText,
                     imageFilePath = imageFilePath,
+                    maxContextTokens = maxContextTokens,
+                    autoCompactEnabled = autoCompactEnabled,
                     toolsJson = toolsJson,
                     toolCore = toolCore,
                     onStatusChanged = onStatusChanged,
@@ -167,6 +171,7 @@ class RemoteLlmClient(
                     userText = promptText,
                     imageFilePath = imageFilePath,
                     maxContextTokens = maxContextTokens,
+                    autoCompactEnabled = autoCompactEnabled,
                     toolsJson = toolsJson,
                     toolCore = toolCore,
                     onStatusChanged = onStatusChanged,
@@ -186,13 +191,14 @@ class RemoteLlmClient(
         userText: String,
         imageFilePath: String?,
         maxContextTokens: Int,
+        autoCompactEnabled: Boolean,
         toolsJson: JSONArray?,
         toolCore: MonolithToolCore,
         onStatusChanged: (String) -> Unit,
         onThoughtDelta: (String) -> Unit,
         onTextDelta: (String) -> Unit
     ) {
-        val messages = JSONArray()
+        var messages = JSONArray()
         messages.put(JSONObject().put("role", "system").put("content", systemPrompt))
         for (m in history.takeLast(18)) {
             if (m.role == MessageRole.SYSTEM || m.text.isBlank()) continue
@@ -218,9 +224,11 @@ class RemoteLlmClient(
         var allowTools = toolsJson != null && toolsJson.length() > 0
         var retriedModel = false
         var retriedNoTools = false
+        var midCompactionCount = 0
         var round = 0
-        while (round < 6 && !cancelRequested.get()) {
+        while (round < 8 && !cancelRequested.get()) {
             round++
+            var lastPromptTokens = 0
             val payload = JSONObject()
                 .put("model", activeModel)
                 .put("messages", messages)
@@ -282,6 +290,8 @@ class RemoteLlmClient(
                         val trimmed = line.trim()
                         if (trimmed.isNotEmpty()) {
                             val obj = runCatching { JSONObject(trimmed) }.getOrNull()
+                            val promptEval = obj?.optInt("prompt_eval_count", 0) ?: 0
+                            if (promptEval > 0) lastPromptTokens = promptEval
                             val msg = obj?.optJSONObject("message")
                             if (msg != null) {
                                 val think = msg.optString("thinking", "")
@@ -334,16 +344,38 @@ class RemoteLlmClient(
                     .put("content", assistantText.toString())
                     .put("tool_calls", toolCallsArr)
             )
+            var addedTokens = ToolCatalog.estimateTextTokens(assistantText.toString()) +
+                ToolCatalog.estimateTextTokens(toolCallsArr.toString()) + 12
             for ((name, args) in pendingToolCalls) {
                 onStatusChanged("ツール実行: $name")
                 val resMap = executeLocalTool(toolCore, name, args)
+                val resJson = mapToJsonString(resMap)
+                addedTokens += ToolCatalog.estimateTextTokens(resJson) + 12
                 messages.put(
                     JSONObject()
                         .put("role", "tool")
                         .put("name", name)
-                        .put("content", mapToJsonString(resMap))
+                        .put("content", resJson)
                 )
             }
+            val (nextMsgs, nextMidCount) = maybeCompactMidLoop(
+                messages = messages,
+                toolsJson = if (allowTools) toolsJson else null,
+                maxContextTokens = maxContextTokens,
+                autoCompactEnabled = autoCompactEnabled,
+                lastRoundToolCount = pendingToolCalls.size,
+                lastPromptTokens = lastPromptTokens,
+                addedTokensSinceLastCall = addedTokens,
+                midCompactionCount = midCompactionCount,
+                isOpenAi = false,
+                baseUrl = baseUrl,
+                apiKey = apiKey,
+                modelName = activeModel,
+                baseSystemPrompt = systemPrompt,
+                onStatusChanged = onStatusChanged
+            )
+            messages = nextMsgs
+            midCompactionCount = nextMidCount
         }
     }
 
@@ -355,6 +387,8 @@ class RemoteLlmClient(
         history: List<ChatMessage>,
         userText: String,
         imageFilePath: String?,
+        maxContextTokens: Int,
+        autoCompactEnabled: Boolean,
         toolsJson: JSONArray?,
         toolCore: MonolithToolCore,
         onStatusChanged: (String) -> Unit,
@@ -362,7 +396,7 @@ class RemoteLlmClient(
         onTextDelta: (String) -> Unit
     ) {
         onStatusChanged("接続中...")
-        val messages = JSONArray()
+        var messages = JSONArray()
         messages.put(JSONObject().put("role", "system").put("content", systemPrompt))
         for (m in history.takeLast(18)) {
             if (m.role == MessageRole.SYSTEM || m.text.isBlank()) continue
@@ -384,9 +418,11 @@ class RemoteLlmClient(
         }
 
         val endpoint = if (baseUrl.endsWith("/v1")) "$baseUrl/chat/completions" else "$baseUrl/v1/chat/completions"
+        var midCompactionCount = 0
         var round = 0
-        while (round < 6 && !cancelRequested.get()) {
+        while (round < 8 && !cancelRequested.get()) {
             round++
+            var lastPromptTokens = 0
             val payload = JSONObject()
                 .put("model", modelName)
                 .put("messages", messages)
@@ -416,6 +452,8 @@ class RemoteLlmClient(
                             val data = trimmed.removePrefix("data:").trim()
                             if (data == "[DONE]") break
                             val obj = runCatching { JSONObject(data) }.getOrNull()
+                            val usagePrompt = obj?.optJSONObject("usage")?.optInt("prompt_tokens", 0) ?: 0
+                            if (usagePrompt > 0) lastPromptTokens = usagePrompt
                             val delta = obj?.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("delta")
                             if (delta != null) {
                                 val reasoning = delta.optString("reasoning_content", "")
@@ -480,16 +518,277 @@ class RemoteLlmClient(
                     .put("content", assistantText.toString())
                     .put("tool_calls", tcArr)
             )
+            var addedTokens = ToolCatalog.estimateTextTokens(assistantText.toString()) +
+                ToolCatalog.estimateTextTokens(tcArr.toString()) + 12
             for ((id, name, argsObj) in executed) {
+                onStatusChanged("ツール実行: $name")
                 val resMap = executeLocalTool(toolCore, name, argsObj)
+                val resJson = mapToJsonString(resMap)
+                addedTokens += ToolCatalog.estimateTextTokens(resJson) + 12
                 messages.put(
                     JSONObject()
                         .put("role", "tool")
                         .put("tool_call_id", id)
-                        .put("content", mapToJsonString(resMap))
+                        .put("name", name)
+                        .put("content", resJson)
                 )
             }
+            val (nextMsgs, nextMidCount) = maybeCompactMidLoop(
+                messages = messages,
+                toolsJson = toolsJson,
+                maxContextTokens = maxContextTokens,
+                autoCompactEnabled = autoCompactEnabled,
+                lastRoundToolCount = executed.size,
+                lastPromptTokens = lastPromptTokens,
+                addedTokensSinceLastCall = addedTokens,
+                midCompactionCount = midCompactionCount,
+                isOpenAi = true,
+                baseUrl = baseUrl,
+                apiKey = apiKey,
+                modelName = modelName,
+                baseSystemPrompt = systemPrompt,
+                onStatusChanged = onStatusChanged
+            )
+            messages = nextMsgs
+            midCompactionCount = nextMidCount
         }
+    }
+
+    private fun estimateMessagesTokens(messages: JSONArray, toolsJson: JSONArray?): Int {
+        var total = 0
+        for (i in 0 until messages.length()) {
+            val m = messages.optJSONObject(i) ?: continue
+            total += 12
+            val contentObj = m.opt("content")
+            when (contentObj) {
+                is String -> total += ToolCatalog.estimateTextTokens(contentObj)
+                is JSONArray -> {
+                    for (j in 0 until contentObj.length()) {
+                        val part = contentObj.optJSONObject(j) ?: continue
+                        val type = part.optString("type", "")
+                        if (type == "image_url") {
+                            total += 256
+                        } else {
+                            total += ToolCatalog.estimateTextTokens(part.optString("text", ""))
+                        }
+                    }
+                }
+            }
+            val imgs = m.optJSONArray("images")
+            if (imgs != null) total += 256 * imgs.length()
+            val tcs = m.optJSONArray("tool_calls")
+            if (tcs != null) total += ToolCatalog.estimateTextTokens(tcs.toString())
+        }
+        if (toolsJson != null && toolsJson.length() > 0) {
+            total += ToolCatalog.estimateTextTokens(toolsJson.toString())
+        }
+        return total
+    }
+
+    private fun maybeCompactMidLoop(
+        messages: JSONArray,
+        toolsJson: JSONArray?,
+        maxContextTokens: Int,
+        autoCompactEnabled: Boolean,
+        lastRoundToolCount: Int,
+        lastPromptTokens: Int,
+        addedTokensSinceLastCall: Int,
+        midCompactionCount: Int,
+        isOpenAi: Boolean,
+        baseUrl: String,
+        apiKey: String,
+        modelName: String,
+        baseSystemPrompt: String,
+        onStatusChanged: (String) -> Unit
+    ): Pair<JSONArray, Int> {
+        if (!autoCompactEnabled || maxContextTokens <= 0 || cancelRequested.get()) {
+            return messages to midCompactionCount
+        }
+        val threshold = (maxContextTokens * 0.80f).toInt()
+        val estNow = estimateMessagesTokens(messages, toolsJson)
+        val effectiveNow = if (lastPromptTokens > 0) {
+            maxOf(estNow, lastPromptTokens + addedTokensSinceLastCall)
+        } else {
+            estNow
+        }
+        if (effectiveNow < threshold) {
+            return messages to midCompactionCount
+        }
+
+        // Stage 1: Prune older tool outputs while protecting the latest round's tool outputs
+        val protectFrom = (messages.length() - lastRoundToolCount).coerceAtLeast(1)
+        var prunedCount = 0
+        for (i in 1 until protectFrom) {
+            val m = messages.optJSONObject(i) ?: continue
+            if (m.optString("role") == "tool") {
+                val content = m.optString("content", "")
+                if (content.length > 240) {
+                    val tName = m.optString("name", "tool").ifBlank { "tool" }
+                    m.put("content", "[省略済: ${tName}の結果（元${content.length}文字）]")
+                    prunedCount++
+                }
+            }
+        }
+        if (prunedCount > 0) {
+            onToolLog("✂ ツール出力刈り込み: 過去${prunedCount}件を省略")
+            val afterPrune = estimateMessagesTokens(messages, toolsJson)
+            if (afterPrune < threshold) {
+                return messages to midCompactionCount
+            }
+        }
+
+        // Stage 2: Mid-loop compaction — summarize older turns/tool traces and rebuild messages
+        var working = messages
+        var nextMidCount = midCompactionCount
+        val tailStart = (messages.length() - lastRoundToolCount - 1).coerceAtLeast(1)
+
+        if (nextMidCount < 2 && tailStart > 1) {
+            onStatusChanged("途中圧縮中...")
+            val transcript = buildString {
+                for (i in 1 until tailStart) {
+                    val m = messages.optJSONObject(i) ?: continue
+                    val role = m.optString("role", "")
+                    val content = when (val c = m.opt("content")) {
+                        is String -> c
+                        is JSONArray -> (0 until c.length()).mapNotNull { idx ->
+                            c.optJSONObject(idx)?.optString("text", "")?.takeIf { it.isNotBlank() }
+                        }.joinToString(" ")
+                        else -> ""
+                    }.replace("\n", " ").take(700)
+                    if (content.isNotBlank()) {
+                        val label = when (role) {
+                            "user" -> "User"
+                            "assistant" -> "Assistant"
+                            "tool" -> "Tool(${m.optString("name", "tool")})"
+                            else -> role
+                        }
+                        appendLine("$label: $content")
+                    }
+                }
+            }.take(7000)
+
+            val summary = if (transcript.isNotBlank()) {
+                requestMidLoopSummary(
+                    isOpenAi = isOpenAi,
+                    baseUrl = baseUrl,
+                    apiKey = apiKey,
+                    modelName = modelName,
+                    maxContextTokens = maxContextTokens,
+                    transcript = transcript
+                )
+            } else {
+                null
+            }
+
+            if (!summary.isNullOrBlank()) {
+                val rebuilt = JSONArray()
+                val updatedSystem = buildString {
+                    append(baseSystemPrompt.trim())
+                    append("\n\n【タスク実行中の途中圧縮要約】\n")
+                    append(summary.trim())
+                }
+                rebuilt.put(JSONObject().put("role", "system").put("content", updatedSystem))
+
+                // Preserve the latest user request so the agent stays anchored to the goal
+                var lastUserMsg: JSONObject? = null
+                for (i in (tailStart - 1) downTo 1) {
+                    val m = messages.optJSONObject(i) ?: continue
+                    if (m.optString("role") == "user") {
+                        lastUserMsg = JSONObject(m.toString())
+                        break
+                    }
+                }
+                if (lastUserMsg != null) {
+                    val uc = lastUserMsg.opt("content")
+                    if (uc is String && uc.length > 1600) {
+                        lastUserMsg.put("content", uc.take(1400) + "\n...（途中圧縮により依頼文の末尾を省略）")
+                    }
+                    rebuilt.put(lastUserMsg)
+                }
+
+                // Append the current round's assistant tool_calls + latest tool outputs
+                for (i in tailStart until messages.length()) {
+                    val m = messages.optJSONObject(i) ?: continue
+                    rebuilt.put(JSONObject(m.toString()))
+                }
+                working = rebuilt
+                nextMidCount++
+            }
+        }
+
+        // Safety valve: if the latest tool outputs alone still exceed 80%, trim oversized latest tool payloads
+        if (estimateMessagesTokens(working, toolsJson) >= threshold) {
+            val latestStart = (working.length() - lastRoundToolCount).coerceAtLeast(1)
+            val perToolCharCap = ((maxContextTokens * 0.45f) / lastRoundToolCount.coerceAtLeast(1)).toInt()
+                .coerceIn(1200, 12000)
+            for (i in latestStart until working.length()) {
+                val m = working.optJSONObject(i) ?: continue
+                if (m.optString("role") == "tool") {
+                    val content = m.optString("content", "")
+                    if (content.length > perToolCharCap) {
+                        val headLen = (perToolCharCap * 0.70f).toInt()
+                        val tailLen = (perToolCharCap * 0.25f).toInt()
+                        val trimmed = content.take(headLen) +
+                            "\n...（コンテキスト保護のため中略: 元${content.length}文字）...\n" +
+                            content.takeLast(tailLen)
+                        m.put("content", trimmed)
+                    }
+                }
+            }
+        }
+
+        val afterTok = estimateMessagesTokens(working, toolsJson)
+        onToolLog("⚡ 途中圧縮: ${effectiveNow}→${afterTok} tok")
+        return working to nextMidCount
+    }
+
+    private fun requestMidLoopSummary(
+        isOpenAi: Boolean,
+        baseUrl: String,
+        apiKey: String,
+        modelName: String,
+        maxContextTokens: Int,
+        transcript: String
+    ): String? {
+        if (cancelRequested.get()) return null
+        return runCatching {
+            val sysPrompt = "あなたはエージェントのタスク実行中コンテキスト圧縮器です。これまでの会話とツール実行結果を、タスク継続に必要な事実・判明した内容・ファイルパス・未完了ステップに絞って日本語の箇条書き（400文字以内）で簡潔に要約してください。前置き不要。"
+            val msgArr = JSONArray()
+                .put(JSONObject().put("role", "system").put("content", sysPrompt))
+                .put(JSONObject().put("role", "user").put("content", transcript))
+
+            val endpoint = if (isOpenAi) {
+                if (baseUrl.endsWith("/v1")) "$baseUrl/chat/completions" else "$baseUrl/v1/chat/completions"
+            } else {
+                "$baseUrl/api/chat"
+            }
+            val payload = JSONObject()
+                .put("model", modelName)
+                .put("messages", msgArr)
+                .put("stream", false)
+            if (!isOpenAi) {
+                payload.put("options", JSONObject().put("num_ctx", minOf(maxContextTokens, 8192)))
+            }
+
+            val conn = openConn(endpoint, "POST", apiKey, connectMs = 8000, readMs = 45000)
+            activeConn.set(conn)
+            try {
+                OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(payload.toString()) }
+                val code = conn.responseCode
+                if (code !in 200..299) return@runCatching null
+                val body = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+                val root = JSONObject(body)
+                val text = if (isOpenAi) {
+                    root.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")?.optString("content", "")
+                } else {
+                    root.optJSONObject("message")?.optString("content", "")
+                }
+                text?.trim()?.take(1200)?.ifBlank { null }
+            } finally {
+                activeConn.compareAndSet(conn, null)
+                conn.disconnect()
+            }
+        }.getOrNull()
     }
 
     suspend fun summarizeForCompaction(
@@ -527,6 +826,7 @@ class RemoteLlmClient(
             maxContextTokens = 8192,
             enabledToolIds = emptySet(),
             imageFilePath = null,
+            autoCompactEnabled = false,
             onThoughtDelta = {},
             onTextDelta = { sb.append(it) }
         ).map {
