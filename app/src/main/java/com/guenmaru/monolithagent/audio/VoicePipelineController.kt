@@ -40,10 +40,13 @@ class VoicePipelineController(
     private val onUtteranceTranscribed: (String) -> Unit
 ) {
     private val running = AtomicBoolean(false)
+    private val dictating = AtomicBoolean(false)
+    private val dictationTranscribeOnStop = AtomicBoolean(false)
     private val speakingOrGenerating = AtomicBoolean(false)
     private val activeGenerationEpoch = AtomicInteger(0)
 
     private var micJob: Job? = null
+    private var dictationJob: Job? = null
     private var ttsJob: Job? = null
     private var ttsChannel: Channel<Pair<Int, String>>? = null
 
@@ -58,6 +61,108 @@ class VoicePipelineController(
     var ttsSpeed: Float = 1.05f
 
     val isRunning: Boolean get() = running.get()
+    val isDictating: Boolean get() = dictating.get()
+
+    /**
+     * Single-shot voice dictation: records speech, stops automatically on VAD end-of-speech
+     * (or early when stopDictation(transcribeCaptured = true) is called), and returns transcribed text.
+     */
+    @SuppressLint("MissingPermission")
+    fun startDictation(
+        onStatusChanged: (String) -> Unit,
+        onResult: (String) -> Unit,
+        onFinished: () -> Unit
+    ): Boolean {
+        if (!voiceEngine.isVadReady || !voiceEngine.isSttReady) return false
+        if (running.get()) stop()
+        if (!dictating.compareAndSet(false, true)) return true
+        dictationTranscribeOnStop.set(false)
+        onStatusChanged("録音中...")
+
+        dictationJob = scope.launch(Dispatchers.IO) {
+            val sampleRate = 16000
+            val windowSamples = 512
+            val maxSamples = sampleRate * 45 // 45s cap
+            val captured = ArrayList<Float>(sampleRate * 8)
+            val minBufBytes = AudioRecord.getMinBufferSize(
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(windowSamples * 4)
+
+            val recorder = AudioRecord(
+                MediaRecorder.AudioSource.MIC,
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                minBufBytes * 2
+            )
+            val vad = voiceEngine.vad
+            vad?.reset()
+
+            val pcmBuffer = ShortArray(windowSamples)
+            val floatBuffer = FloatArray(windowSamples)
+            var delivered = false
+
+            try {
+                recorder.startRecording()
+                while (dictating.get() && scope.isActive && captured.size < maxSamples) {
+                    val read = recorder.read(pcmBuffer, 0, windowSamples)
+                    if (read <= 0) continue
+                    for (i in 0 until read) {
+                        val f = pcmBuffer[i] / 32768.0f
+                        floatBuffer[i] = f
+                        captured.add(f)
+                    }
+                    if (vad != null) {
+                        val frame = if (read == windowSamples) floatBuffer else floatBuffer.copyOf(read)
+                        vad.acceptWaveform(frame)
+                        if (!vad.empty()) {
+                            val segment = vad.front()
+                            vad.pop()
+                            if (segment.samples.size >= sampleRate / 4) {
+                                onStatusChanged("文字起こし中...")
+                                val text = runCatching { voiceEngine.transcribe(segment.samples) }.getOrDefault("").trim()
+                                if (text.isNotBlank()) {
+                                    delivered = true
+                                    onResult(text)
+                                }
+                                break
+                            }
+                        }
+                    }
+                }
+
+                // If user tapped Mic to finish manually (or hit max length) without VAD triggering yet
+                if (!delivered && dictationTranscribeOnStop.get() && captured.size >= sampleRate / 4) {
+                    onStatusChanged("文字起こし中...")
+                    val allSamples = FloatArray(captured.size) { captured[it] }
+                    val text = runCatching { voiceEngine.transcribe(allSamples) }.getOrDefault("").trim()
+                    if (text.isNotBlank()) {
+                        onResult(text)
+                    }
+                }
+            } finally {
+                runCatching { recorder.stop() }
+                runCatching { recorder.release() }
+                dictating.set(false)
+                dictationTranscribeOnStop.set(false)
+                onStatusChanged("")
+                onFinished()
+            }
+        }
+        return true
+    }
+
+    fun stopDictation(transcribeCaptured: Boolean = true) {
+        if (!dictating.get()) return
+        dictationTranscribeOnStop.set(transcribeCaptured)
+        dictating.set(false)
+        if (!transcribeCaptured) {
+            dictationJob?.cancel()
+            dictationJob = null
+        }
+    }
 
     @SuppressLint("MissingPermission")
     fun start(currentlyGenerating: Boolean = false): Boolean {

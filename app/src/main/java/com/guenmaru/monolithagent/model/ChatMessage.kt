@@ -30,6 +30,7 @@ data class ChatMessage(
     val toolLogs: List<String> = emptyList(),
     val mode: InteractionMode = InteractionMode.TEXT,
     val isStreaming: Boolean = false,
+    val statusText: String = "",
     val timestampMs: Long = System.currentTimeMillis(),
     val attachmentName: String? = null,
     val attachmentPath: String? = null,

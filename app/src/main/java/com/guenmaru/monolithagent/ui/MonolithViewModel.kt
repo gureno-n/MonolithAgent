@@ -82,6 +82,9 @@ data class MonolithUiState(
     val isGenerating: Boolean = false,
     val voiceState: VoiceState = VoiceState.IDLE,
     val isVoiceModeActive: Boolean = false,
+    val isDictating: Boolean = false,
+    val dictationStatus: String = "",
+    val pendingDictationText: String? = null,
     val showSetupDialog: Boolean = false,
     val showSettingsScreen: Boolean = false,
     val recentToolLog: String? = null
@@ -1040,13 +1043,15 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             attachmentPath = attachment?.localPath,
             isImageAttachment = attachment?.isImage == true
         )
+        val selectedOptPre = activeModelOption(stateNow)
         val assistantMsg = ChatMessage(
             role = MessageRole.ASSISTANT,
             text = "",
             thought = "",
             toolLogs = emptyList(),
             mode = mode,
-            isStreaming = true
+            isStreaming = true,
+            statusText = if (selectedOptPre.provider == LlmProvider.REMOTE) "接続中..." else "処理中..."
         )
         activeAssistantMsgId = assistantMsg.id
 
@@ -1104,7 +1109,12 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     val nextText = if (textChunk.isNotEmpty()) {
                         (msg.text + textChunk).replace(Regex("^\\[VOICE_MODE\\]\\s*"), "")
                     } else msg.text
-                    msg.copy(thought = nextThought, text = nextText)
+                    val nextStatus = when {
+                        nextText.isNotBlank() -> ""
+                        nextThought.isNotBlank() -> "思考中..."
+                        else -> msg.statusText
+                    }
+                    msg.copy(thought = nextThought, text = nextText, statusText = nextStatus)
                 }
             }
 
@@ -1138,6 +1148,11 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     maxContextTokens = stateNow.maxContextTokens,
                     enabledToolIds = stateNow.enabledToolIds,
                     imageFilePath = imagePathForLlm,
+                    onStatusChanged = { st ->
+                        updateAssistantMessage(assistantMsg.id) { msg ->
+                            if (msg.text.isBlank()) msg.copy(statusText = st) else msg
+                        }
+                    },
                     onThoughtDelta = onThought,
                     onTextDelta = onText
                 )
@@ -1161,13 +1176,14 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             result.onFailure { err ->
                 updateAssistantMessage(assistantMsg.id) { msg ->
                     val errText = if (msg.text.isBlank()) "エラー: ${err.message}" else msg.text
-                    msg.copy(text = errText, isStreaming = false)
+                    msg.copy(text = errText, isStreaming = false, statusText = "")
                 }
             }.onSuccess {
                 updateAssistantMessage(assistantMsg.id) { msg ->
                     msg.copy(
                         text = msg.text.replace(Regex("^\\[VOICE_MODE\\]\\s*"), "").trim(),
-                        isStreaming = false
+                        isStreaming = false,
+                        statusText = ""
                     )
                 }
             }
@@ -1177,7 +1193,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             } catch (t: Throwable) {
                 updateAssistantMessage(assistantMsg.id) { msg ->
                     val errText = if (msg.text.isBlank()) "エラー: ${t.message ?: t.javaClass.simpleName}" else msg.text
-                    msg.copy(text = errText, isStreaming = false)
+                    msg.copy(text = errText, isStreaming = false, statusText = "")
                 }
             } finally {
                 activeAssistantMsgId = null
@@ -1190,13 +1206,59 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
     /**
      * Freely toggles Voice Mode ON/OFF at any time — NEVER cancels ongoing LLM text generation.
      */
+    fun consumeDictationText() {
+        _uiState.update { it.copy(pendingDictationText = null) }
+    }
+
+    fun toggleDictation(hasAudioPermission: Boolean) {
+        if (!hasAudioPermission) {
+            _uiState.update { it.copy(statusBanner = "マイク権限を許可してください") }
+            return
+        }
+        if (_uiState.value.isDictating || voiceController.isDictating) {
+            voiceController.stopDictation(transcribeCaptured = true)
+            return
+        }
+        if (_uiState.value.isVoiceModeActive) {
+            voiceController.stopDictation(transcribeCaptured = false)
+        voiceController.stop()
+            _uiState.update { it.copy(isVoiceModeActive = false, voiceState = VoiceState.IDLE) }
+        }
+        if (!voiceEngine.isVadReady || !voiceEngine.isSttReady) {
+            _uiState.update {
+                it.copy(
+                    showSetupDialog = true,
+                    statusBanner = "VAD/STTモデルが未配置です"
+                )
+            }
+            return
+        }
+        val started = voiceController.startDictation(
+            onStatusChanged = { st ->
+                _uiState.update { it.copy(dictationStatus = st) }
+            },
+            onResult = { text ->
+                _uiState.update { it.copy(pendingDictationText = text) }
+            },
+            onFinished = {
+                _uiState.update { it.copy(isDictating = false, dictationStatus = "") }
+            }
+        )
+        _uiState.update { it.copy(isDictating = started) }
+    }
+
     fun toggleVoiceMode(hasAudioPermission: Boolean) {
+        if (_uiState.value.isDictating || voiceController.isDictating) {
+            voiceController.stopDictation(transcribeCaptured = false)
+            _uiState.update { it.copy(isDictating = false, dictationStatus = "") }
+        }
         if (!hasAudioPermission) {
             _uiState.update { it.copy(statusBanner = "マイク権限を許可してください") }
             return
         }
         if (_uiState.value.isVoiceModeActive) {
-            voiceController.stop()
+            voiceController.stopDictation(transcribeCaptured = false)
+        voiceController.stop()
             _uiState.update {
                 it.copy(
                     isVoiceModeActive = false,
@@ -1292,7 +1354,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { state ->
             state.copy(
                 isGenerating = false,
-                messages = state.messages.map { if (it.isStreaming) it.copy(isStreaming = false) else it }
+                messages = state.messages.map { if (it.isStreaming) it.copy(isStreaming = false, statusText = "") else it }
             )
         }
         persistActiveSession()
@@ -1338,6 +1400,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
     }
 
     override fun onCleared() {
+        voiceController.stopDictation(transcribeCaptured = false)
         voiceController.stop()
         androidTts.release()
         voiceEngine.release()

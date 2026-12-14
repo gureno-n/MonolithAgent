@@ -10,6 +10,11 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.foundation.Canvas
@@ -278,6 +283,14 @@ private fun MonolithScreenContent(
         }
     }
 
+    LaunchedEffect(state.pendingDictationText) {
+        val incoming = state.pendingDictationText
+        if (!incoming.isNullOrBlank()) {
+            draftText = if (draftText.isBlank()) incoming else "$draftText $incoming"
+            viewModel.consumeDictationText()
+        }
+    }
+
     ModalNavigationDrawer(
         drawerState = drawerState,
         drawerContent = {
@@ -463,6 +476,27 @@ private fun MonolithScreenContent(
                     }
                 }
 
+                // Dictation Status Bar (Left Mic Voice Input Mode)
+                if (state.isDictating) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(colors.chipSelectedBg)
+                            .padding(horizontal = 16.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Default.Mic, contentDescription = null, tint = colors.accentPrimary, modifier = Modifier.size(16.dp))
+                        Text(
+                            text = state.dictationStatus.ifBlank { "録音中..." },
+                            color = colors.accentPrimary,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+
                 // Pending Attachment Preview Bar
                 state.pendingAttachment?.let { attachment ->
                     AttachmentPreviewBar(
@@ -482,24 +516,25 @@ private fun MonolithScreenContent(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    // Left Mic Button: Voice Dictation Mode (Speech-to-Text into input field)
                     Box(
                         modifier = Modifier
                             .size(42.dp)
                             .clip(CircleShape)
-                            .background(if (state.isVoiceModeActive) colors.accentSecondary else colors.buttonSurface)
+                            .background(if (state.isDictating) colors.accentPrimary else colors.buttonSurface)
                             .clickable {
                                 if (!hasAudioPermission) {
                                     onRequestAudioPermission()
                                 } else {
-                                    viewModel.toggleVoiceMode(true)
+                                    viewModel.toggleDictation(true)
                                 }
                             },
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
-                            imageVector = if (state.isVoiceModeActive) Icons.Default.Mic else Icons.Default.MicOff,
-                            contentDescription = "音声",
-                            tint = if (state.isVoiceModeActive) colors.bg else colors.textPrimary,
+                            imageVector = if (state.isDictating) Icons.Default.Stop else Icons.Default.Mic,
+                            contentDescription = "音声入力",
+                            tint = if (state.isDictating) colors.bg else colors.textPrimary,
                             modifier = Modifier.size(20.dp)
                         )
                     }
@@ -574,24 +609,66 @@ private fun MonolithScreenContent(
                         shape = RoundedCornerShape(12.dp)
                     )
 
-                    val canSend = state.llmReady && (draftText.isNotBlank() || state.pendingAttachment != null)
+                    val hasDraftOrAttachment = draftText.isNotBlank() || state.pendingAttachment != null
+                    val canSend = state.llmReady && hasDraftOrAttachment
                     if (state.isGenerating) {
-                        IconButton(onClick = { viewModel.stopGeneration() }) {
-                            Icon(Icons.Default.Stop, contentDescription = "停止", tint = colors.accentDanger)
+                        Box(
+                            modifier = Modifier
+                                .size(42.dp)
+                                .clip(CircleShape)
+                                .background(colors.accentDanger.copy(alpha = 0.18f))
+                                .border(1.dp, colors.accentDanger.copy(alpha = 0.6f), CircleShape)
+                                .clickable { viewModel.stopGeneration() },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Default.Stop, contentDescription = "停止", tint = colors.accentDanger, modifier = Modifier.size(20.dp))
                         }
-                    } else {
-                        IconButton(
-                            enabled = canSend,
-                            onClick = {
-                                val toSend = draftText
-                                draftText = ""
-                                viewModel.sendUserMessage(toSend, InteractionMode.TEXT)
-                            }
+                    } else if (hasDraftOrAttachment) {
+                        Box(
+                            modifier = Modifier
+                                .size(42.dp)
+                                .clip(CircleShape)
+                                .background(if (canSend) colors.accentPrimary else colors.buttonSurface)
+                                .clickable(enabled = canSend) {
+                                    val toSend = draftText
+                                    draftText = ""
+                                    viewModel.sendUserMessage(toSend, InteractionMode.TEXT)
+                                },
+                            contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 Icons.AutoMirrored.Filled.Send,
                                 contentDescription = "送信",
-                                tint = if (canSend) colors.accentPrimary else colors.textSecondary
+                                tint = if (canSend) colors.bg else colors.textSecondary,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                    } else {
+                        // Gemini-style Real-Time Live Conversation Button when input is empty
+                        Box(
+                            modifier = Modifier
+                                .size(42.dp)
+                                .clip(CircleShape)
+                                .background(if (state.isVoiceModeActive) colors.accentSecondary else colors.buttonSurface)
+                                .border(
+                                    1.dp,
+                                    if (state.isVoiceModeActive) colors.accentSecondary else colors.border,
+                                    CircleShape
+                                )
+                                .clickable {
+                                    if (!hasAudioPermission) {
+                                        onRequestAudioPermission()
+                                    } else {
+                                        viewModel.toggleVoiceMode(true)
+                                    }
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.GraphicEq,
+                                contentDescription = "リアルタイム会話",
+                                tint = if (state.isVoiceModeActive) colors.bg else colors.textPrimary,
+                                modifier = Modifier.size(20.dp)
                             )
                         }
                     }
@@ -1025,12 +1102,18 @@ private fun ChatBubble(
                 }
 
                 Spacer(Modifier.height(4.dp))
-                Text(
-                    text = message.text.ifBlank { if (message.isStreaming) "..." else "" },
-                    color = colors.textPrimary,
-                    fontSize = 14.sp,
-                    lineHeight = 21.sp
-                )
+                if (!isUser && message.isStreaming && message.text.isBlank()) {
+                    HermesLoadingIndicator(
+                        statusText = message.statusText.ifBlank { "読込中..." }
+                    )
+                } else {
+                    Text(
+                        text = message.text,
+                        color = colors.textPrimary,
+                        fontSize = 14.sp,
+                        lineHeight = 21.sp
+                    )
+                }
             }
 
             if (isUser) {
@@ -1652,5 +1735,68 @@ private fun ContextLegendRow(dotColor: Color, label: String, tokens: Int) {
             fontSize = 12.sp,
             fontFamily = FontFamily.Monospace
         )
+    }
+}
+
+@Composable
+private fun HermesLoadingIndicator(statusText: String) {
+    val colors = LocalMonolithColors.current
+    val transition = rememberInfiniteTransition(label = "hermesLoader")
+    val phase by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 3f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 900, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "hermesPhase"
+    )
+    var elapsedSec by remember { mutableStateOf(0) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(1000L)
+            elapsedSec += 1
+        }
+    }
+
+    Row(
+        modifier = Modifier.padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        // Animated 3-bar wave indicator
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            for (i in 0 until 3) {
+                val dist = kotlin.math.abs(phase - i.toFloat()).let { d -> minOf(d, 3f - d) }
+                val factor = (1f - dist.coerceIn(0f, 1f))
+                val barHeight = (6f + 10f * factor).dp
+                val barColor = if (factor > 0.5f) colors.accentSecondary else colors.accentPrimary.copy(alpha = 0.45f)
+                Box(
+                    modifier = Modifier
+                        .width(3.dp)
+                        .height(barHeight)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(barColor)
+                )
+            }
+        }
+        Text(
+            text = statusText,
+            color = colors.textSecondary,
+            fontSize = 12.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Medium
+        )
+        if (elapsedSec > 0) {
+            Text(
+                text = "${elapsedSec}s",
+                color = colors.textSecondary.copy(alpha = 0.6f),
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace
+            )
+        }
     }
 }

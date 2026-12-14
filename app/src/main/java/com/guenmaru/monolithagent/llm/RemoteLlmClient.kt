@@ -115,6 +115,7 @@ class RemoteLlmClient(
         maxContextTokens: Int,
         enabledToolIds: Set<String>,
         imageFilePath: String? = null,
+        onStatusChanged: (String) -> Unit = {},
         onThoughtDelta: (String) -> Unit,
         onTextDelta: (String) -> Unit
     ): Result<Unit> = withContext(Dispatchers.IO) {
@@ -152,6 +153,7 @@ class RemoteLlmClient(
                     imageFilePath = imageFilePath,
                     toolsJson = toolsJson,
                     toolCore = toolCore,
+                    onStatusChanged = onStatusChanged,
                     onThoughtDelta = onThoughtDelta,
                     onTextDelta = onTextDelta
                 )
@@ -167,6 +169,7 @@ class RemoteLlmClient(
                     maxContextTokens = maxContextTokens,
                     toolsJson = toolsJson,
                     toolCore = toolCore,
+                    onStatusChanged = onStatusChanged,
                     onThoughtDelta = onThoughtDelta,
                     onTextDelta = onTextDelta
                 )
@@ -185,6 +188,7 @@ class RemoteLlmClient(
         maxContextTokens: Int,
         toolsJson: JSONArray?,
         toolCore: MonolithToolCore,
+        onStatusChanged: (String) -> Unit,
         onThoughtDelta: (String) -> Unit,
         onTextDelta: (String) -> Unit
     ) {
@@ -226,6 +230,7 @@ class RemoteLlmClient(
                 payload.put("tools", toolsJson)
             }
 
+            onStatusChanged(if (round == 1) "接続中..." else "応答生成中...")
             val conn = openConn(endpoint, "POST", apiKey, connectMs = 10000, readMs = 120000)
             activeConn.set(conn)
             val assistantText = StringBuilder()
@@ -234,6 +239,7 @@ class RemoteLlmClient(
 
             try {
                 OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(payload.toString()) }
+                onStatusChanged(if (round == 1) "モデル読込中..." else "応答待機中...")
                 val code = conn.responseCode
                 if (code !in 200..299) {
                     val errBody = runCatching {
@@ -329,6 +335,7 @@ class RemoteLlmClient(
                     .put("tool_calls", toolCallsArr)
             )
             for ((name, args) in pendingToolCalls) {
+                onStatusChanged("ツール実行: $name")
                 val resMap = executeLocalTool(toolCore, name, args)
                 messages.put(
                     JSONObject()
@@ -350,9 +357,11 @@ class RemoteLlmClient(
         imageFilePath: String?,
         toolsJson: JSONArray?,
         toolCore: MonolithToolCore,
+        onStatusChanged: (String) -> Unit,
         onThoughtDelta: (String) -> Unit,
         onTextDelta: (String) -> Unit
     ) {
+        onStatusChanged("接続中...")
         val messages = JSONArray()
         messages.put(JSONObject().put("role", "system").put("content", systemPrompt))
         for (m in history.takeLast(18)) {
