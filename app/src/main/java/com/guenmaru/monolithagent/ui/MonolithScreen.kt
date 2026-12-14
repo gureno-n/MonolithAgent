@@ -968,9 +968,12 @@ private fun ChatBubble(
 
                 Spacer(Modifier.height(4.dp))
                 if (!isUser && message.isStreaming && message.text.isBlank()) {
-                    HermesLoadingIndicator(
-                        statusText = message.statusText.ifBlank { "読込中..." }
-                    )
+                    val rawStatus = message.statusText.ifBlank { "Loading..." }
+                    val isThinkingDuplicate = message.thought.isNotBlank() &&
+                        (rawStatus == "Thinking..." || rawStatus == "Processing..." || rawStatus == "Generating..." || rawStatus == "Loading...")
+                    if (!isThinkingDuplicate) {
+                        StatusLineIndicator(statusText = rawStatus)
+                    }
                 } else {
                     SelectionContainer {
                         Text(
@@ -1621,66 +1624,15 @@ private fun ContextLegendRow(dotColor: Color, label: String, tokens: Int) {
 }
 
 @Composable
-private fun HermesLoadingIndicator(statusText: String) {
+private fun StatusLineIndicator(statusText: String) {
     val colors = LocalMonolithColors.current
-    val transition = rememberInfiniteTransition(label = "hermesLoader")
-    val phase by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 3f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 900, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "hermesPhase"
+    Text(
+        text = "▶ $statusText",
+        color = colors.accentWarn,
+        fontSize = 11.sp,
+        fontFamily = FontFamily.Monospace,
+        modifier = Modifier.padding(vertical = 2.dp)
     )
-    var elapsedSec by remember { mutableStateOf(0) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            delay(1000L)
-            elapsedSec += 1
-        }
-    }
-
-    Row(
-        modifier = Modifier.padding(vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        // Animated 3-bar wave indicator
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(3.dp)
-        ) {
-            for (i in 0 until 3) {
-                val dist = kotlin.math.abs(phase - i.toFloat()).let { d -> minOf(d, 3f - d) }
-                val factor = (1f - dist.coerceIn(0f, 1f))
-                val barHeight = (6f + 10f * factor).dp
-                val barColor = if (factor > 0.5f) colors.accentSecondary else colors.accentPrimary.copy(alpha = 0.45f)
-                Box(
-                    modifier = Modifier
-                        .width(3.dp)
-                        .height(barHeight)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(barColor)
-                )
-            }
-        }
-        Text(
-            text = statusText,
-            color = colors.textSecondary,
-            fontSize = 12.sp,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Medium
-        )
-        if (elapsedSec > 0) {
-            Text(
-                text = "${elapsedSec}s",
-                color = colors.textSecondary.copy(alpha = 0.6f),
-                fontSize = 10.sp,
-                fontFamily = FontFamily.Monospace
-            )
-        }
-    }
 }
 
 @Composable

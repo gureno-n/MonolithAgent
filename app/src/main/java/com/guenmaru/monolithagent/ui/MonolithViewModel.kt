@@ -1165,7 +1165,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             toolLogs = emptyList(),
             mode = mode,
             isStreaming = true,
-            statusText = if (selectedOptPre.provider == LlmProvider.REMOTE) "接続中..." else "処理中..."
+            statusText = if (selectedOptPre.provider == LlmProvider.REMOTE) "Connecting..." else "Processing..."
         )
         activeAssistantMsgId = assistantMsg.id
 
@@ -1225,7 +1225,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     } else msg.text
                     val nextStatus = when {
                         nextText.isNotBlank() -> ""
-                        nextThought.isNotBlank() -> "思考中..."
+                        nextThought.isNotBlank() -> "Thinking..."
                         else -> msg.statusText
                     }
                     msg.copy(thought = nextThought, text = nextText, statusText = nextStatus)

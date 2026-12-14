@@ -238,7 +238,7 @@ class RemoteLlmClient(
                 payload.put("tools", toolsJson)
             }
 
-            onStatusChanged(if (round == 1) "接続中..." else "応答生成中...")
+            onStatusChanged(if (round == 1) "Connecting..." else "Generating...")
             val conn = openConn(endpoint, "POST", apiKey, connectMs = 10000, readMs = 120000)
             activeConn.set(conn)
             val assistantText = StringBuilder()
@@ -247,7 +247,7 @@ class RemoteLlmClient(
 
             try {
                 OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(payload.toString()) }
-                onStatusChanged(if (round == 1) "モデル読込中..." else "応答待機中...")
+                onStatusChanged(if (round == 1) "Loading..." else "Generating...")
                 val code = conn.responseCode
                 if (code !in 200..299) {
                     val errBody = runCatching {
@@ -347,7 +347,7 @@ class RemoteLlmClient(
             var addedTokens = ToolCatalog.estimateTextTokens(assistantText.toString()) +
                 ToolCatalog.estimateTextTokens(toolCallsArr.toString()) + 12
             for ((name, args) in pendingToolCalls) {
-                onStatusChanged("ツール実行: $name")
+                onStatusChanged("Tool: $name")
                 val resMap = executeLocalTool(toolCore, name, args)
                 val resJson = mapToJsonString(resMap)
                 addedTokens += ToolCatalog.estimateTextTokens(resJson) + 12
@@ -395,7 +395,7 @@ class RemoteLlmClient(
         onThoughtDelta: (String) -> Unit,
         onTextDelta: (String) -> Unit
     ) {
-        onStatusChanged("接続中...")
+        onStatusChanged("Connecting...")
         var messages = JSONArray()
         messages.put(JSONObject().put("role", "system").put("content", systemPrompt))
         for (m in history.takeLast(18)) {
@@ -521,7 +521,7 @@ class RemoteLlmClient(
             var addedTokens = ToolCatalog.estimateTextTokens(assistantText.toString()) +
                 ToolCatalog.estimateTextTokens(tcArr.toString()) + 12
             for ((id, name, argsObj) in executed) {
-                onStatusChanged("ツール実行: $name")
+                onStatusChanged("Tool: $name")
                 val resMap = executeLocalTool(toolCore, name, argsObj)
                 val resJson = mapToJsonString(resMap)
                 addedTokens += ToolCatalog.estimateTextTokens(resJson) + 12
@@ -643,7 +643,7 @@ class RemoteLlmClient(
         val tailStart = (messages.length() - lastRoundToolCount - 1).coerceAtLeast(1)
 
         if (nextMidCount < 2 && tailStart > 1) {
-            onStatusChanged("途中圧縮中...")
+            onStatusChanged("Compacting...")
             val transcript = buildString {
                 for (i in 1 until tailStart) {
                     val m = messages.optJSONObject(i) ?: continue

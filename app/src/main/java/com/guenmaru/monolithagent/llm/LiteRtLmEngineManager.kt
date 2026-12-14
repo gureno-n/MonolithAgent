@@ -417,7 +417,7 @@ class LiteRtLmEngineManager(
                 val rawResults = mutableListOf<Pair<String, JsonElement>>()
                 for (tc in pendingToolCalls) {
                     if (cancelRequested.get()) break
-                    onStatusChanged("ツール実行: ${tc.name}")
+                    onStatusChanged("Tool: ${tc.name}")
                     val argsObj = runCatching {
                         val el = gson.toJsonTree(tc.arguments)
                         if (el != null && el.isJsonObject) el.asJsonObject else JsonObject()
@@ -464,7 +464,7 @@ class LiteRtLmEngineManager(
 
                 val projectedTokens = currentKvTokens + addedTokens
                 if (autoCompactEnabled && threshold > 0 && projectedTokens >= threshold && midCompactionCount < 2) {
-                    onStatusChanged("途中圧縮中...")
+                    onStatusChanged("Compacting...")
                     val midSummary = summarizeMidLoop(eng, turnTrace.toString())
                     if (!midSummary.isNullOrBlank() && !cancelRequested.get()) {
                         val mergedSummary = buildString {
@@ -497,13 +497,13 @@ class LiteRtLmEngineManager(
                         }
                         val afterKvTokens = runCatching { freshConv.getTokenCount() }.getOrDefault(0)
                         onToolLog("⚡ 途中圧縮(Local): ${currentKvTokens}→${afterKvTokens} tok")
-                        onStatusChanged("応答生成中...")
+                        onStatusChanged("Generating...")
                         nextMessage = Message.user(continuationPrompt)
                         continue
                     }
                 }
 
-                onStatusChanged("応答生成中...")
+                onStatusChanged("Generating...")
                 val toolContents = safeToolPairs.map { (name, payload) ->
                     Content.ToolResponse(name, payload)
                 }
