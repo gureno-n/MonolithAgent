@@ -88,12 +88,15 @@ fun SettingsScreen(
     onBack: () -> Unit,
     onSelectThemeMode: (AppThemeMode) -> Unit,
     onSelectContextTokens: (Int) -> Unit,
+    onToggleAutoCompact: (Boolean) -> Unit,
     onSelectTtsEngineMode: (TtsEngineMode) -> Unit,
     onSelectSpeakerId: (Int) -> Unit,
     onChangeSpeechRate: (Float) -> Unit,
     onTestSpeakTts: () -> Unit,
     onSaveSystemPrompt: (String) -> Unit,
     onSaveMemoryFolderPath: (String) -> Unit,
+    onSaveExportFolderPath: (String) -> Unit,
+    onSaveArchiveFolderPath: (String) -> Unit,
     onResetSystemPrompt: () -> Unit,
     onToggleTool: (String, Boolean) -> Unit,
     onSetAllTools: (Boolean) -> Unit,
@@ -109,6 +112,8 @@ fun SettingsScreen(
     val colors = LocalMonolithColors.current
     var promptDraft by remember(state.systemPrompt) { mutableStateOf(state.systemPrompt) }
     var memoryPathDraft by remember(state.memoryFolderPath) { mutableStateOf(state.memoryFolderPath) }
+    var exportPathDraft by remember(state.exportFolderPath) { mutableStateOf(state.exportFolderPath) }
+    var archivePathDraft by remember(state.archiveFolderPath) { mutableStateOf(state.archiveFolderPath) }
     var remoteUrlDraft by remember(state.remoteBaseUrl) { mutableStateOf(state.remoteBaseUrl) }
     var remoteApiKeyDraft by remember(state.remoteApiKey) { mutableStateOf(state.remoteApiKey) }
     val isRemoteModel = state.availableModels.firstOrNull { it.id == state.selectedModelId }?.provider == LlmProvider.REMOTE
@@ -248,6 +253,27 @@ fun SettingsScreen(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
+                            text = "自動圧縮 (80%)",
+                            color = colors.textPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Switch(
+                            checked = state.autoCompactEnabled,
+                            onCheckedChange = onToggleAutoCompact,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = colors.bg,
+                                checkedTrackColor = colors.accentSecondary
+                            )
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
                             text = state.llmBackend,
                             color = colors.textSecondary,
                             fontSize = 11.sp,
@@ -380,53 +406,28 @@ fun SettingsScreen(
                     }
                 }
 
-                // Memory Folder Path
-                SettingsSectionCard(title = "Memoryパス") {
-                    val resolvedDir = remember(memoryPathDraft) {
-                        val trimmed = memoryPathDraft.trim()
-                        if (trimmed.startsWith("/")) File(trimmed)
-                        else File(Environment.getExternalStorageDirectory(), trimmed)
-                    }
-                    val exists = resolvedDir.exists() && resolvedDir.isDirectory
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(8.dp)
-                                .clip(CircleShape)
-                                .background(if (exists) colors.accentSecondary else colors.accentWarn)
-                        )
-                        OutlinedTextField(
-                            value = memoryPathDraft,
-                            onValueChange = { memoryPathDraft = it },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f),
-                            textStyle = androidx.compose.ui.text.TextStyle(
-                                color = colors.textPrimary,
-                                fontSize = 12.sp,
-                                fontFamily = FontFamily.Monospace
-                            ),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = colors.accentPrimary,
-                                unfocusedBorderColor = colors.border,
-                                cursorColor = colors.accentPrimary
-                            ),
-                            shape = RoundedCornerShape(8.dp)
-                        )
-                        Button(
-                            onClick = { onSaveMemoryFolderPath(memoryPathDraft) },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = colors.accentPrimary,
-                                contentColor = colors.bg
-                            ),
-                            shape = RoundedCornerShape(8.dp)
-                        ) {
-                            Text("保存", fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
+                // Storage Paths (Memory / Share Export / Compaction Archive)
+                SettingsSectionCard(title = "保存先") {
+                    FolderPathSettingRow(
+                        label = "Memory",
+                        value = memoryPathDraft,
+                        onValueChange = { memoryPathDraft = it },
+                        onSave = { onSaveMemoryFolderPath(memoryPathDraft) }
+                    )
+                    HorizontalDivider(color = colors.border.copy(alpha = 0.6f), thickness = 1.dp)
+                    FolderPathSettingRow(
+                        label = "共有ログ",
+                        value = exportPathDraft,
+                        onValueChange = { exportPathDraft = it },
+                        onSave = { onSaveExportFolderPath(exportPathDraft) }
+                    )
+                    HorizontalDivider(color = colors.border.copy(alpha = 0.6f), thickness = 1.dp)
+                    FolderPathSettingRow(
+                        label = "圧縮アーカイブ",
+                        value = archivePathDraft,
+                        onValueChange = { archivePathDraft = it },
+                        onSave = { onSaveArchiveFolderPath(archivePathDraft) }
+                    )
                 }
 
                 // 3. TTS
@@ -1006,4 +1007,74 @@ private fun AddScheduleDialog(
 
 private fun formatInterval(minutes: Long): String {
     return if (minutes >= 60L && minutes % 60L == 0L) "${minutes / 60L}h" else "${minutes}m"
+}
+
+@Composable
+private fun FolderPathSettingRow(
+    label: String,
+    value: String,
+    onValueChange: (String) -> Unit,
+    onSave: () -> Unit
+) {
+    val colors = LocalMonolithColors.current
+    val resolvedDir = remember(value) {
+        val trimmed = value.trim()
+        if (trimmed.startsWith("/")) File(trimmed)
+        else File(Environment.getExternalStorageDirectory(), trimmed)
+    }
+    val exists = resolvedDir.exists() && resolvedDir.isDirectory
+
+    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(if (exists) colors.accentSecondary else colors.accentWarn)
+            )
+            Text(
+                text = label,
+                color = colors.textSecondary,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedTextField(
+                value = value,
+                onValueChange = onValueChange,
+                singleLine = true,
+                modifier = Modifier.weight(1f),
+                textStyle = androidx.compose.ui.text.TextStyle(
+                    color = colors.textPrimary,
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace
+                ),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = colors.accentPrimary,
+                    unfocusedBorderColor = colors.border,
+                    cursorColor = colors.accentPrimary
+                ),
+                shape = RoundedCornerShape(8.dp)
+            )
+            Button(
+                onClick = onSave,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = colors.accentPrimary,
+                    contentColor = colors.bg
+                ),
+                shape = RoundedCornerShape(8.dp)
+            ) {
+                Text("保存", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
 }

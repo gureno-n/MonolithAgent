@@ -220,8 +220,9 @@ private fun MonolithScreenContent(
     val uncompactedMessages = remember(state.messages, safeCompactedCount) {
         state.messages.drop(safeCompactedCount)
     }
-    val chatTokens = remember(uncompactedMessages, state.compactedSummary) {
-        val summaryTok = ToolCatalog.estimateTextTokens(state.compactedSummary)
+    val chatTokens = remember(uncompactedMessages, state.compactedSummary, state.compactedBlocks) {
+        val summaryTok = ToolCatalog.estimateTextTokens(state.compactedSummary) +
+            state.compactedBlocks.sumOf { ToolCatalog.estimateTextTokens(it) }
         val msgTok = uncompactedMessages.sumOf { m ->
             ToolCatalog.estimateTextTokens(m.text) +
                 (if (m.thought.isNotBlank()) ToolCatalog.estimateTextTokens(m.thought) / 2 else 0) +
@@ -258,12 +259,15 @@ private fun MonolithScreenContent(
             onBack = { viewModel.setShowSettingsScreen(false) },
             onSelectThemeMode = { viewModel.setThemeMode(it) },
             onSelectContextTokens = { viewModel.setMaxContextTokens(it) },
+            onToggleAutoCompact = { viewModel.setAutoCompactEnabled(it) },
             onSelectTtsEngineMode = { viewModel.setTtsEngineMode(it) },
             onSelectSpeakerId = { viewModel.setTtsSpeakerId(it) },
             onChangeSpeechRate = { viewModel.setTtsSpeechRate(it) },
             onTestSpeakTts = { viewModel.testSpeakTts() },
             onSaveSystemPrompt = { viewModel.saveSystemPrompt(it) },
             onSaveMemoryFolderPath = { viewModel.saveMemoryFolderPath(it) },
+            onSaveExportFolderPath = { viewModel.saveExportFolderPath(it) },
+            onSaveArchiveFolderPath = { viewModel.saveArchiveFolderPath(it) },
             onResetSystemPrompt = { viewModel.resetSystemPromptToDefault() },
             onToggleTool = { id, on -> viewModel.toggleTool(id, on) },
             onSetAllTools = { viewModel.setAllToolsEnabled(it) },
@@ -714,6 +718,7 @@ private fun MonolithScreenContent(
             chatTokens = chatTokens,
             maxTokens = state.maxContextTokens,
             compactedSummary = state.compactedSummary,
+            compactedBlocks = state.compactedBlocks,
             isCompacting = state.isCompacting,
             canCompact = state.llmReady && !state.isGenerating && !state.isCompacting && uncompactedMessages.size >= 2,
             onCompact = { viewModel.compactContext() },
@@ -1546,6 +1551,7 @@ private fun ContextDetailDialog(
     chatTokens: Int,
     maxTokens: Int,
     compactedSummary: String,
+    compactedBlocks: List<String>,
     isCompacting: Boolean,
     canCompact: Boolean,
     onCompact: () -> Unit,
@@ -1673,23 +1679,37 @@ private fun ContextDetailDialog(
                     ContextLegendRow(colors.border, "空き", free)
                 }
 
-                if (compactedSummary.isNotBlank()) {
+                if (compactedSummary.isNotBlank() || compactedBlocks.isNotEmpty()) {
+                    val badge = if (compactedBlocks.isNotEmpty()) " (${compactedBlocks.size}/3)" else ""
                     Text(
-                        text = if (showSummary) "▼ 圧縮済" else "▶ 圧縮済",
+                        text = (if (showSummary) "▼ 圧縮済" else "▶ 圧縮済") + badge,
                         color = colors.accentSecondary,
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,
                         modifier = Modifier.clickable { showSummary = !showSummary }
                     )
                     if (showSummary) {
+                        val previewText = buildString {
+                            if (compactedSummary.isNotBlank()) {
+                                appendLine("【重要事実】")
+                                appendLine(compactedSummary.trim())
+                            }
+                            if (compactedBlocks.isNotEmpty()) {
+                                if (isNotEmpty()) appendLine()
+                                compactedBlocks.forEachIndexed { idx, blk ->
+                                    appendLine("[Block ${idx + 1}]")
+                                    appendLine(blk.trim())
+                                }
+                            }
+                        }.trim()
                         Text(
-                            text = compactedSummary,
+                            text = previewText,
                             color = colors.textSecondary,
                             fontSize = 11.sp,
                             lineHeight = 16.sp,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(max = 120.dp)
+                                .heightIn(max = 140.dp)
                                 .verticalScroll(rememberScrollState())
                                 .clip(RoundedCornerShape(6.dp))
                                 .background(colors.bg)

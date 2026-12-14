@@ -87,7 +87,10 @@ data class AppSettingsData(
     val ttsSpeechRate: Float = 1.05f,
     val systemPrompt: String = AppSettingsRepository.DEFAULT_SYSTEM_PROMPT,
     val enabledToolIds: Set<String> = ToolCatalog.defaultEnabledIds,
-    val memoryFolderPath: String = AppSettingsRepository.DEFAULT_MEMORY_FOLDER_PATH
+    val autoCompactEnabled: Boolean = true,
+    val memoryFolderPath: String = AppSettingsRepository.DEFAULT_MEMORY_FOLDER_PATH,
+    val exportFolderPath: String = AppSettingsRepository.DEFAULT_EXPORT_FOLDER_PATH,
+    val archiveFolderPath: String = AppSettingsRepository.DEFAULT_ARCHIVE_FOLDER_PATH
 )
 
 class AppSettingsRepository(context: Context) {
@@ -110,6 +113,10 @@ class AppSettingsRepository(context: Context) {
 
         val savedMemoryPath = prefs.getString(KEY_MEMORY_FOLDER_PATH, DEFAULT_MEMORY_FOLDER_PATH)
             ?.trim().orEmpty().ifBlank { DEFAULT_MEMORY_FOLDER_PATH }
+        val savedExportPath = prefs.getString(KEY_EXPORT_FOLDER_PATH, DEFAULT_EXPORT_FOLDER_PATH)
+            ?.trim().orEmpty().ifBlank { DEFAULT_EXPORT_FOLDER_PATH }
+        val savedArchivePath = prefs.getString(KEY_ARCHIVE_FOLDER_PATH, DEFAULT_ARCHIVE_FOLDER_PATH)
+            ?.trim().orEmpty().ifBlank { DEFAULT_ARCHIVE_FOLDER_PATH }
 
         val selectedModelId = prefs.getString(KEY_SELECTED_MODEL_ID, LOCAL_DEFAULT_MODEL_ID)
             ?.trim().orEmpty().ifBlank { LOCAL_DEFAULT_MODEL_ID }
@@ -137,7 +144,10 @@ class AppSettingsRepository(context: Context) {
             ttsSpeechRate = prefs.getFloat(KEY_TTS_SPEECH_RATE, 1.05f).coerceIn(0.6f, 1.8f),
             systemPrompt = prompt,
             enabledToolIds = tools,
-            memoryFolderPath = savedMemoryPath
+            autoCompactEnabled = prefs.getBoolean(KEY_AUTO_COMPACT_ENABLED, true),
+            memoryFolderPath = savedMemoryPath,
+            exportFolderPath = savedExportPath,
+            archiveFolderPath = savedArchivePath
         )
     }
 
@@ -185,9 +195,23 @@ class AppSettingsRepository(context: Context) {
         prefs.edit().putStringSet(KEY_ENABLED_TOOLS, HashSet(ids)).apply()
     }
 
+    fun saveAutoCompactEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_COMPACT_ENABLED, enabled).apply()
+    }
+
     fun saveMemoryFolderPath(path: String) {
-        val clean = path.trim().trimStart('/').ifBlank { DEFAULT_MEMORY_FOLDER_PATH }
+        val clean = path.trim().ifBlank { DEFAULT_MEMORY_FOLDER_PATH }
         prefs.edit().putString(KEY_MEMORY_FOLDER_PATH, clean).apply()
+    }
+
+    fun saveExportFolderPath(path: String) {
+        val clean = path.trim().ifBlank { DEFAULT_EXPORT_FOLDER_PATH }
+        prefs.edit().putString(KEY_EXPORT_FOLDER_PATH, clean).apply()
+    }
+
+    fun saveArchiveFolderPath(path: String) {
+        val clean = path.trim().ifBlank { DEFAULT_ARCHIVE_FOLDER_PATH }
+        prefs.edit().putString(KEY_ARCHIVE_FOLDER_PATH, clean).apply()
     }
 
     companion object {
@@ -203,11 +227,16 @@ class AppSettingsRepository(context: Context) {
         private const val KEY_TTS_SPEECH_RATE = "tts_speech_rate"
         private const val KEY_SYSTEM_PROMPT = "system_prompt"
         private const val KEY_ENABLED_TOOLS = "enabled_tool_ids"
+        private const val KEY_AUTO_COMPACT_ENABLED = "auto_compact_enabled"
         private const val KEY_MEMORY_FOLDER_PATH = "memory_folder_path"
+        private const val KEY_EXPORT_FOLDER_PATH = "export_folder_path"
+        private const val KEY_ARCHIVE_FOLDER_PATH = "archive_folder_path"
 
         const val LOCAL_DEFAULT_MODEL_ID = "local:default"
         const val DEFAULT_REMOTE_URL = "http://192.168.1.10:11434"
         const val DEFAULT_MEMORY_FOLDER_PATH = "Documents/MonolithMemory"
+        const val DEFAULT_EXPORT_FOLDER_PATH = "Documents/MonolithLogs"
+        const val DEFAULT_ARCHIVE_FOLDER_PATH = "Documents/MonolithArchive"
 
         val PRESET_REMOTE_MODELS: List<String> = listOf(
             "Qwen4-35B-A3B-Enpitsu-JA-v2",

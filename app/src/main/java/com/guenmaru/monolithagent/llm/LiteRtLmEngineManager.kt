@@ -243,7 +243,7 @@ class LiteRtLmEngineManager(
             val tempConv = eng.createConversation(
                 ConversationConfig(
                     systemInstruction = Contents.of(
-                        "あなたは会話コンテキスト圧縮器です。与えられた会話から、重要な事実・決定事項・ユーザーの好み・ファイルパス・未完了タスクだけを日本語の箇条書き（400文字以内）で簡潔に要約してください。前置きや挨拶は不要です。"
+                        "あなたは会話コンテキスト圧縮器です。必ず以下の2セクション形式のみで日本語出力してください（前置き・挨拶不要）。\n[FACTS]\n既存の重要事実と今回の会話を統合し、変わらない前提・決定事項・パス・進行中タスクを3〜5行の箇条書き（250文字以内）で最新化する。\n[BLOCK]\n今回新しく圧縮する会話の要点だけを3〜5行の箇条書き（250文字以内）で要約する。"
                     ),
                     tools = emptyList(),
                     automaticToolCalling = false,

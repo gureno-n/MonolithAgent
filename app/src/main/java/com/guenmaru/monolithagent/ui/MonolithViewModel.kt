@@ -67,7 +67,10 @@ data class MonolithUiState(
     val androidTtsReady: Boolean = false,
     val systemPrompt: String = AppSettingsRepository.DEFAULT_SYSTEM_PROMPT,
     val enabledToolIds: Set<String> = ToolCatalog.defaultEnabledIds,
+    val autoCompactEnabled: Boolean = true,
     val memoryFolderPath: String = AppSettingsRepository.DEFAULT_MEMORY_FOLDER_PATH,
+    val exportFolderPath: String = AppSettingsRepository.DEFAULT_EXPORT_FOLDER_PATH,
+    val archiveFolderPath: String = AppSettingsRepository.DEFAULT_ARCHIVE_FOLDER_PATH,
     val scheduledTasks: List<ScheduledTask> = emptyList(),
     val voiceReady: Boolean = false,
     val statusBanner: String = "モデルをスキャン中...",
@@ -76,6 +79,7 @@ data class MonolithUiState(
     val activeSessionTitle: String = "新しいチャット",
     val messages: List<ChatMessage> = emptyList(),
     val compactedSummary: String = "",
+    val compactedBlocks: List<String> = emptyList(),
     val compactedCount: Int = 0,
     val isCompacting: Boolean = false,
     val pendingAttachment: PendingAttachment? = null,
@@ -110,7 +114,10 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             ttsSpeechRate = initialSettings.ttsSpeechRate,
             systemPrompt = initialSettings.systemPrompt,
             enabledToolIds = initialSettings.enabledToolIds,
+            autoCompactEnabled = initialSettings.autoCompactEnabled,
             memoryFolderPath = initialSettings.memoryFolderPath,
+            exportFolderPath = initialSettings.exportFolderPath,
+            archiveFolderPath = initialSettings.archiveFolderPath,
             scheduledTasks = scheduleRepo.loadAll()
         )
     )
@@ -236,6 +243,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 activeSessionTitle = initialSession.title,
                 messages = initialSession.messages,
                 compactedSummary = initialSession.compactedSummary,
+                compactedBlocks = initialSession.compactedBlocks,
                 compactedCount = initialSession.compactedCount.coerceIn(0, initialSession.messages.size)
             )
         }
@@ -617,11 +625,101 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         saveSystemPrompt(AppSettingsRepository.DEFAULT_SYSTEM_PROMPT)
     }
 
+    fun setAutoCompactEnabled(enabled: Boolean) {
+        settingsRepo.saveAutoCompactEnabled(enabled)
+        _uiState.update { it.copy(autoCompactEnabled = enabled) }
+    }
+
     fun saveMemoryFolderPath(path: String) {
-        val clean = path.trim().trimStart('/').ifBlank { AppSettingsRepository.DEFAULT_MEMORY_FOLDER_PATH }
+        val clean = path.trim().ifBlank { AppSettingsRepository.DEFAULT_MEMORY_FOLDER_PATH }
         settingsRepo.saveMemoryFolderPath(clean)
         _uiState.update { it.copy(memoryFolderPath = clean, statusBanner = "Memory: $clean") }
         applyConversationSettings()
+    }
+
+    fun saveExportFolderPath(path: String) {
+        val clean = path.trim().ifBlank { AppSettingsRepository.DEFAULT_EXPORT_FOLDER_PATH }
+        settingsRepo.saveExportFolderPath(clean)
+        _uiState.update { it.copy(exportFolderPath = clean) }
+    }
+
+    fun saveArchiveFolderPath(path: String) {
+        val clean = path.trim().ifBlank { AppSettingsRepository.DEFAULT_ARCHIVE_FOLDER_PATH }
+        settingsRepo.saveArchiveFolderPath(clean)
+        _uiState.update { it.copy(archiveFolderPath = clean) }
+    }
+
+    private fun resolveStorageDir(configuredPath: String, fallbackSubdir: String): Pair<File, String> {
+        val hasAllFiles = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            true
+        }
+        val clean = configuredPath.trim()
+        return if (hasAllFiles && clean.isNotBlank()) {
+            val dir = if (clean.startsWith("/")) File(clean) else File(Environment.getExternalStorageDirectory(), clean)
+            dir to clean
+        } else {
+            File(getApplication<Application>().filesDir, fallbackSubdir) to "filesDir/$fallbackSubdir"
+        }
+    }
+
+    private fun buildCombinedCompactedContext(pinnedFacts: String, blocks: List<String>): String {
+        val sb = StringBuilder()
+        if (pinnedFacts.isNotBlank()) {
+            sb.appendLine("【重要事実】")
+            sb.appendLine(pinnedFacts.trim())
+        }
+        if (blocks.isNotEmpty()) {
+            if (sb.isNotEmpty()) sb.appendLine()
+            sb.appendLine("【過去の要約ログ】")
+            blocks.forEachIndexed { idx, blk ->
+                sb.appendLine("[${idx + 1}] ${blk.trim()}")
+            }
+        }
+        return sb.toString().trim()
+    }
+
+    private fun parseCompactionResult(raw: String, existingFacts: String): Pair<String, String> {
+        val cleaned = raw.trim()
+        val factsIdx = cleaned.indexOf("[FACTS]")
+        val blockIdx = cleaned.indexOf("[BLOCK]")
+        return if (factsIdx >= 0 && blockIdx > factsIdx) {
+            val facts = cleaned.substring(factsIdx + "[FACTS]".length, blockIdx).trim().take(1000)
+            val block = cleaned.substring(blockIdx + "[BLOCK]".length).trim().take(900)
+            facts.ifBlank { existingFacts.take(1000) } to block.ifBlank { cleaned.take(900) }
+        } else if (blockIdx >= 0) {
+            val block = cleaned.substring(blockIdx + "[BLOCK]".length).trim().take(900)
+            existingFacts.take(1000) to block.ifBlank { cleaned.take(900) }
+        } else {
+            existingFacts.take(1000) to cleaned.take(900)
+        }
+    }
+
+    private fun archiveDroppedBlock(sessionId: String, sessionTitle: String, block: String) {
+        if (block.isBlank()) return
+        runCatching {
+            val (outDir, _) = resolveStorageDir(_uiState.value.archiveFolderPath, "archive")
+            if (!outDir.exists()) outDir.mkdirs()
+            val safeTitle = sessionTitle
+                .replace(Regex("[^\\p{L}\\p{N}_-]"), "_")
+                .take(24)
+                .ifBlank { "session" }
+            val shortId = sessionId.take(8)
+            val outFile = File(outDir, "archive_${safeTitle}_${shortId}.md")
+            val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.JAPAN).format(Date())
+            val entry = buildString {
+                if (!outFile.exists()) {
+                    appendLine("# MonolithAgent Archived Compaction Blocks")
+                    appendLine("- Session: $sessionTitle ($sessionId)")
+                    appendLine()
+                }
+                appendLine("## Archived ($ts)")
+                appendLine(block.trim())
+                appendLine()
+            }
+            outFile.appendText(entry, Charsets.UTF_8)
+        }
     }
 
     fun toggleTool(toolId: String, enabled: Boolean) {
@@ -652,7 +750,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 systemPrompt = state.systemPrompt,
                 enabledToolIds = state.enabledToolIds,
                 memoryFolderPath = state.memoryFolderPath,
-                compactedSummary = state.compactedSummary
+                compactedSummary = buildCombinedCompactedContext(state.compactedSummary, state.compactedBlocks)
                 )
             }
         }
@@ -726,7 +824,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     enabledToolIds = stateSnap.enabledToolIds,
                     memoryFolderPath = stateSnap.memoryFolderPath,
                     initialHistory = stateSnap.messages.drop(stateSnap.compactedCount.coerceIn(0, stateSnap.messages.size)),
-                    compactedSummary = stateSnap.compactedSummary
+                    compactedSummary = buildCombinedCompactedContext(stateSnap.compactedSummary, stateSnap.compactedBlocks)
                 )
                 res.onSuccess { chosen ->
                     llmOk = true
@@ -781,6 +879,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     activeSessionTitle = fresh.title,
                     messages = emptyList(),
                     compactedSummary = "",
+                    compactedBlocks = emptyList(),
                     compactedCount = 0,
                     pendingAttachment = null,
                     recentToolLog = null
@@ -808,6 +907,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     activeSessionTitle = target.title,
                     messages = target.messages,
                     compactedSummary = target.compactedSummary,
+                    compactedBlocks = target.compactedBlocks,
                     compactedCount = target.compactedCount.coerceIn(0, target.messages.size),
                     pendingAttachment = null,
                     recentToolLog = null
@@ -819,7 +919,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     systemPrompt = _uiState.value.systemPrompt,
                     enabledToolIds = _uiState.value.enabledToolIds,
                     memoryFolderPath = _uiState.value.memoryFolderPath,
-                    compactedSummary = target.compactedSummary
+                    compactedSummary = buildCombinedCompactedContext(target.compactedSummary, target.compactedBlocks)
                 ) }
             }
         }
@@ -855,6 +955,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                         activeSessionTitle = next.title,
                         messages = next.messages,
                         compactedSummary = next.compactedSummary,
+                        compactedBlocks = next.compactedBlocks,
                         compactedCount = next.compactedCount.coerceIn(0, next.messages.size),
                         pendingAttachment = null,
                         recentToolLog = null
@@ -867,7 +968,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                             systemPrompt = _uiState.value.systemPrompt,
                             enabledToolIds = _uiState.value.enabledToolIds,
                             memoryFolderPath = _uiState.value.memoryFolderPath,
-                            compactedSummary = next.compactedSummary
+                            compactedSummary = buildCombinedCompactedContext(next.compactedSummary, next.compactedBlocks)
                         )
                     }
                 }
@@ -913,11 +1014,13 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             stopGeneration()
             val keepCompacted = idx >= _uiState.value.compactedCount
             val nextSummary = if (keepCompacted) _uiState.value.compactedSummary else ""
+            val nextBlocks = if (keepCompacted) _uiState.value.compactedBlocks else emptyList()
             val nextCompactedCount = if (keepCompacted) _uiState.value.compactedCount.coerceIn(0, preceding.size) else 0
             _uiState.update {
                 it.copy(
                     messages = preceding,
                     compactedSummary = nextSummary,
+                    compactedBlocks = nextBlocks,
                     compactedCount = nextCompactedCount,
                     pendingAttachment = carriedAttachment,
                     activeSessionTitle = if (preceding.isEmpty()) finalPrompt.replace("\n", " ").take(28).ifBlank { "新しいチャット" } else it.activeSessionTitle,
@@ -931,7 +1034,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                         systemPrompt = _uiState.value.systemPrompt,
                         enabledToolIds = _uiState.value.enabledToolIds,
                         memoryFolderPath = _uiState.value.memoryFolderPath,
-                        compactedSummary = nextSummary
+                        compactedSummary = buildCombinedCompactedContext(nextSummary, nextBlocks)
                     )
                 }
             }
@@ -985,20 +1088,11 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             .ifBlank { "session" }
         val fileName = "monolith_${stamp}_${safeTitle}.md"
 
-        val hasAllFiles = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            Environment.isExternalStorageManager()
-        } else {
-            true
-        }
-        val outDir = if (hasAllFiles) {
-            File(Environment.getExternalStorageDirectory(), "Documents/MonolithLogs")
-        } else {
-            File(getApplication<Application>().filesDir, "exports")
-        }
+        val (outDir, baseDisplay) = resolveStorageDir(_uiState.value.exportFolderPath, "exports")
         if (!outDir.exists()) outDir.mkdirs()
         val outFile = File(outDir, fileName)
         runCatching { outFile.writeText(markdown, Charsets.UTF_8) }
-        val displayPath = if (hasAllFiles) "Documents/MonolithLogs/$fileName" else "filesDir/exports/$fileName"
+        val displayPath = "$baseDisplay/$fileName"
         _uiState.update { it.copy(statusBanner = "履歴を出力: $displayPath") }
         return markdown to displayPath
     }
@@ -1141,7 +1235,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     modelName = selectedOpt.modelName,
                     systemPrompt = stateNow.systemPrompt,
                     memoryFolderPath = stateNow.memoryFolderPath,
-                    compactedSummary = stateNow.compactedSummary,
+                    compactedSummary = buildCombinedCompactedContext(stateNow.compactedSummary, stateNow.compactedBlocks),
                     history = priorHistory,
                     userText = llmPrompt,
                     mode = mode,
@@ -1199,6 +1293,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 activeAssistantMsgId = null
                 _uiState.update { it.copy(isGenerating = false) }
                 persistActiveSession()
+                checkAutoCompaction()
             }
         }
     }
@@ -1286,13 +1381,36 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun compactContext() {
+    private fun checkAutoCompaction() {
+        val state = _uiState.value
+        if (!state.autoCompactEnabled || !state.llmReady || state.isGenerating || state.isCompacting) return
+        val safeOffset = state.compactedCount.coerceIn(0, state.messages.size)
+        val uncompacted = state.messages.drop(safeOffset)
+        if (uncompacted.size < 4) return
+
+        val promptTok = ToolCatalog.estimateTextTokens(state.systemPrompt) + 45
+        val toolsTok = ToolCatalog.estimateToolsTokens(state.enabledToolIds)
+        val combinedSummary = buildCombinedCompactedContext(state.compactedSummary, state.compactedBlocks)
+        val summaryTok = ToolCatalog.estimateTextTokens(combinedSummary)
+        val msgTok = uncompacted.sumOf { m ->
+            ToolCatalog.estimateTextTokens(m.text) +
+                (if (m.thought.isNotBlank()) ToolCatalog.estimateTextTokens(m.thought) / 2 else 0) +
+                (if (m.isImageAttachment) 256 else 0)
+        }
+        val total = promptTok + toolsTok + summaryTok + msgTok
+        val ratio = total.toFloat() / state.maxContextTokens.coerceAtLeast(1).toFloat()
+        if (ratio >= 0.80f) {
+            compactContext(isAuto = true)
+        }
+    }
+
+    fun compactContext(isAuto: Boolean = false) {
         val state = _uiState.value
         if (!state.llmReady || state.isGenerating || state.isCompacting) return
         val safeOffset = state.compactedCount.coerceIn(0, state.messages.size)
         val uncompacted = state.messages.drop(safeOffset)
         if (uncompacted.size < 2) {
-            _uiState.update { it.copy(statusBanner = "圧縮対象なし") }
+            if (!isAuto) _uiState.update { it.copy(statusBanner = "圧縮対象なし") }
             return
         }
 
@@ -1300,8 +1418,10 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         val toCompact = if (keepTail > 0) uncompacted.dropLast(keepTail) else uncompacted
         val remainingTail = if (keepTail > 0) state.messages.takeLast(keepTail) else emptyList()
         val newCompactedCount = state.messages.size - remainingTail.size
+        val sessionIdSnap = state.activeSessionId
+        val sessionTitleSnap = state.activeSessionTitle
 
-        _uiState.update { it.copy(isCompacting = true, statusBanner = "圧縮中...") }
+        _uiState.update { it.copy(isCompacting = true, statusBanner = if (isAuto) "自動圧縮中..." else "圧縮中...") }
         val selectedOpt = activeModelOption(state)
         viewModelScope.launch(Dispatchers.Default) {
             val res = if (selectedOpt.provider == LlmProvider.REMOTE) {
@@ -1315,22 +1435,35 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             } else {
                 llmManager.summarizeForCompaction(toCompact, state.compactedSummary)
             }
-            res.onSuccess { summary ->
+            res.onSuccess { rawOut ->
+                val (newFacts, newBlock) = parseCompactionResult(rawOut, state.compactedSummary)
+                val nextBlocks = state.compactedBlocks.toMutableList()
+                if (newBlock.isNotBlank()) {
+                    nextBlocks.add(newBlock)
+                }
+                while (nextBlocks.size > MAX_COMPACTED_BLOCKS) {
+                    val dropped = nextBlocks.removeAt(0)
+                    archiveDroppedBlock(sessionIdSnap, sessionTitleSnap, dropped)
+                }
+                val combined = buildCombinedCompactedContext(newFacts, nextBlocks)
                 if (llmManager.isReady) {
-                    llmManager.resetConversation(
-                        history = remainingTail,
-                        systemPrompt = _uiState.value.systemPrompt,
-                        enabledToolIds = _uiState.value.enabledToolIds,
-                        memoryFolderPath = _uiState.value.memoryFolderPath,
-                        compactedSummary = summary
-                    )
+                    runCatching {
+                        llmManager.resetConversation(
+                            history = remainingTail,
+                            systemPrompt = _uiState.value.systemPrompt,
+                            enabledToolIds = _uiState.value.enabledToolIds,
+                            memoryFolderPath = _uiState.value.memoryFolderPath,
+                            compactedSummary = combined
+                        )
+                    }
                 }
                 _uiState.update {
                     it.copy(
-                        compactedSummary = summary,
+                        compactedSummary = newFacts,
+                        compactedBlocks = nextBlocks,
                         compactedCount = newCompactedCount,
                         isCompacting = false,
-                        statusBanner = "圧縮完了"
+                        statusBanner = if (isAuto) "自動圧縮完了" else "圧縮完了"
                     )
                 }
                 persistActiveSession()
@@ -1343,6 +1476,10 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 }
             }
         }
+    }
+
+    companion object {
+        private const val MAX_COMPACTED_BLOCKS = 3
     }
 
     fun stopGeneration() {
@@ -1388,6 +1525,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             updatedAtMs = System.currentTimeMillis(),
             messages = state.messages.map { it.copy(isStreaming = false) },
             compactedSummary = state.compactedSummary,
+            compactedBlocks = state.compactedBlocks,
             compactedCount = state.compactedCount.coerceIn(0, state.messages.size)
         )
         _uiState.update { s ->

@@ -9,5 +9,6 @@ data class ChatSession(
     val updatedAtMs: Long = System.currentTimeMillis(),
     val messages: List<ChatMessage> = emptyList(),
     val compactedSummary: String = "",
+    val compactedBlocks: List<String> = emptyList(),
     val compactedCount: Int = 0
 )

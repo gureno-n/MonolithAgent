@@ -29,6 +29,7 @@ class SessionRepository(appContext: Context) {
         val updatedAtMs: Long? = null,
         val messages: List<StoredMessageDto>? = null,
         val compactedSummary: String? = null,
+        val compactedBlocks: List<String>? = null,
         val compactedCount: Int? = null
     )
 
@@ -76,6 +77,7 @@ class SessionRepository(appContext: Context) {
                     updatedAtMs = dto.updatedAtMs ?: file.lastModified(),
                     messages = msgs,
                     compactedSummary = dto.compactedSummary.orEmpty(),
+                    compactedBlocks = dto.compactedBlocks.orEmpty(),
                     compactedCount = (dto.compactedCount ?: 0).coerceIn(0, msgs.size)
                 )
             }.getOrNull()
@@ -107,6 +109,7 @@ class SessionRepository(appContext: Context) {
                 )
             },
             compactedSummary = session.compactedSummary,
+            compactedBlocks = session.compactedBlocks,
             compactedCount = session.compactedCount
         )
         val json = gson.toJson(dto)
