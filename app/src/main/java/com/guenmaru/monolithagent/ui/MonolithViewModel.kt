@@ -156,8 +156,11 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             )
         )
         val remoteNames = linkedSetOf<String>()
-        remoteNames.addAll(AppSettingsRepository.PRESET_REMOTE_MODELS)
-        remoteNames.addAll(discovered)
+        if (discovered.isNotEmpty()) {
+            remoteNames.addAll(discovered)
+        } else {
+            remoteNames.addAll(AppSettingsRepository.PRESET_REMOTE_MODELS)
+        }
         for (name in remoteNames) {
             list += LlmModelOption(
                 id = "remote:$name",
@@ -190,7 +193,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             _uiState.update { it.copy(voiceState = state) }
         },
         onBargeIn = {
-            llmManager.cancelActiveGeneration()
+            if (llmManager.isReady) { viewModelScope.launch(Dispatchers.IO) { llmManager.cancelActiveGeneration() } }
             remoteLlmClient.cancelActiveRequest()
             activeGenJob?.cancel()
             activeAssistantMsgId = null
@@ -474,9 +477,25 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             res.onSuccess { models ->
                 settingsRepo.saveDiscoveredRemoteModels(models)
                 _uiState.update { state ->
+                    val opts = buildModelOptions(state.inventory, models)
+                    var nextSelected = state.selectedModelId
+                    if (nextSelected.startsWith("remote:") && opts.none { it.id == nextSelected }) {
+                        val rawName = nextSelected.removePrefix("remote:").lowercase(Locale.US).substringBefore(":")
+                        val matched = opts.firstOrNull {
+                            it.provider == LlmProvider.REMOTE &&
+                                (it.modelName.equals(rawName, ignoreCase = true) ||
+                                    it.modelName.lowercase(Locale.US).substringBefore(":") == rawName ||
+                                    it.modelName.lowercase(Locale.US).contains(rawName))
+                        }
+                        if (matched != null) {
+                            nextSelected = matched.id
+                            settingsRepo.saveSelectedModelId(nextSelected)
+                        }
+                    }
                     state.copy(
+                        selectedModelId = nextSelected,
                         discoveredRemoteModels = models,
-                        availableModels = buildModelOptions(state.inventory, models),
+                        availableModels = opts,
                         remoteConnected = true,
                         isFetchingRemoteModels = false
                     )
@@ -613,15 +632,17 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
 
     private fun applyConversationSettings() {
         val state = _uiState.value
-        if (!state.llmReady || state.isGenerating) return
-        viewModelScope.launch {
-            llmManager.resetConversation(
+        if (!llmManager.isReady || state.isGenerating) return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                llmManager.resetConversation(
                 history = state.messages.drop(state.compactedCount.coerceIn(0, state.messages.size)),
                 systemPrompt = state.systemPrompt,
                 enabledToolIds = state.enabledToolIds,
                 memoryFolderPath = state.memoryFolderPath,
                 compactedSummary = state.compactedSummary
-            )
+                )
+            }
         }
     }
 
@@ -665,7 +686,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
     fun refreshAndInitializeModels() {
         viewModelScope.launch(Dispatchers.IO) {
             val stateSnap = _uiState.value
-            val targetTokens = stateSnap.maxContextTokens
+            val targetTokens = stateSnap.maxContextTokens.coerceAtMost(16384)
             _uiState.update { it.copy(isInitializing = true, statusBanner = "端末内モデルを確認中...") }
             val inv = ModelPaths.scan(getApplication())
             _uiState.update { it.copy(inventory = inv, availableModels = buildModelOptions(inv, it.discoveredRemoteModels)) }
@@ -745,12 +766,12 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     recentToolLog = null
                 )
             }
-            if (_uiState.value.llmReady) {
-                llmManager.resetConversation(
+            if (llmManager.isReady) {
+                runCatching { llmManager.resetConversation(
                     history = emptyList(),
                     systemPrompt = _uiState.value.systemPrompt,
                     enabledToolIds = _uiState.value.enabledToolIds
-                )
+                ) }
             }
         }
     }
@@ -772,14 +793,14 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     recentToolLog = null
                 )
             }
-            if (_uiState.value.llmReady) {
-                llmManager.resetConversation(
+            if (llmManager.isReady) {
+                runCatching { llmManager.resetConversation(
                     history = target.messages.drop(target.compactedCount.coerceIn(0, target.messages.size)),
                     systemPrompt = _uiState.value.systemPrompt,
                     enabledToolIds = _uiState.value.enabledToolIds,
                     memoryFolderPath = _uiState.value.memoryFolderPath,
                     compactedSummary = target.compactedSummary
-                )
+                ) }
             }
         }
     }
@@ -802,8 +823,8 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                         recentToolLog = null
                     )
                 }
-                if (_uiState.value.llmReady) {
-                    llmManager.resetConversation(emptyList(), _uiState.value.systemPrompt, _uiState.value.enabledToolIds)
+                if (llmManager.isReady) {
+                    runCatching { llmManager.resetConversation(emptyList(), _uiState.value.systemPrompt, _uiState.value.enabledToolIds) }
                 }
             } else if (wasActive) {
                 val next = remaining.first()
@@ -819,14 +840,16 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                         recentToolLog = null
                     )
                 }
-                if (_uiState.value.llmReady) {
-                    llmManager.resetConversation(
-                        history = next.messages.drop(next.compactedCount.coerceIn(0, next.messages.size)),
-                        systemPrompt = _uiState.value.systemPrompt,
-                        enabledToolIds = _uiState.value.enabledToolIds,
-                        memoryFolderPath = _uiState.value.memoryFolderPath,
-                        compactedSummary = next.compactedSummary
-                    )
+                if (llmManager.isReady) {
+                    runCatching {
+                        llmManager.resetConversation(
+                            history = next.messages.drop(next.compactedCount.coerceIn(0, next.messages.size)),
+                            systemPrompt = _uiState.value.systemPrompt,
+                            enabledToolIds = _uiState.value.enabledToolIds,
+                            memoryFolderPath = _uiState.value.memoryFolderPath,
+                            compactedSummary = next.compactedSummary
+                        )
+                    }
                 }
             } else {
                 _uiState.update { it.copy(sessions = remaining) }
@@ -881,13 +904,17 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     recentToolLog = null
                 )
             }
-            llmManager.resetConversation(
-                history = preceding.drop(nextCompactedCount),
-                systemPrompt = _uiState.value.systemPrompt,
-                enabledToolIds = _uiState.value.enabledToolIds,
-                memoryFolderPath = _uiState.value.memoryFolderPath,
-                compactedSummary = nextSummary
-            )
+            if (llmManager.isReady) {
+                runCatching {
+                    llmManager.resetConversation(
+                        history = preceding.drop(nextCompactedCount),
+                        systemPrompt = _uiState.value.systemPrompt,
+                        enabledToolIds = _uiState.value.enabledToolIds,
+                        memoryFolderPath = _uiState.value.memoryFolderPath,
+                        compactedSummary = nextSummary
+                    )
+                }
+            }
             sendUserMessage(finalPrompt, InteractionMode.TEXT)
         }
     }
@@ -982,7 +1009,8 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         val imagePathForLlm = if (attachment?.isImage == true) attachment.localPath else null
 
         activeGenJob?.cancel()
-        llmManager.cancelActiveGeneration()
+        remoteLlmClient.cancelActiveRequest()
+        if (llmManager.isReady) { viewModelScope.launch(Dispatchers.IO) { llmManager.cancelActiveGeneration() } }
         if (voiceController.isRunning) {
             voiceController.interruptOutput()
         }
@@ -1035,6 +1063,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         val priorHistory = stateNow.messages.drop(stateNow.compactedCount.coerceIn(0, stateNow.messages.size))
 
         activeGenJob = viewModelScope.launch(Dispatchers.Default) {
+            try {
             val onThought: (String) -> Unit = { delta ->
                 updateAssistantMessage(assistantMsg.id) { msg ->
                     msg.copy(thought = msg.thought + delta)
@@ -1100,9 +1129,18 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 }
             }
 
-            activeAssistantMsgId = null
-            _uiState.update { it.copy(isGenerating = false) }
-            persistActiveSession()
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                updateAssistantMessage(assistantMsg.id) { msg ->
+                    val errText = if (msg.text.isBlank()) "エラー: ${t.message ?: t.javaClass.simpleName}" else msg.text
+                    msg.copy(text = errText, isStreaming = false)
+                }
+            } finally {
+                activeAssistantMsgId = null
+                _uiState.update { it.copy(isGenerating = false) }
+                persistActiveSession()
+            }
         }
     }
 
@@ -1203,7 +1241,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun stopGeneration() {
-        llmManager.cancelActiveGeneration()
+        if (llmManager.isReady) { viewModelScope.launch(Dispatchers.IO) { llmManager.cancelActiveGeneration() } }
         remoteLlmClient.cancelActiveRequest()
         voiceController.interruptOutput()
         activeGenJob?.cancel()

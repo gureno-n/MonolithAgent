@@ -37,7 +37,10 @@ class RemoteLlmClient(
 
     fun cancelActiveRequest() {
         cancelRequested.set(true)
-        runCatching { activeConn.getAndSet(null)?.disconnect() }
+        val conn = activeConn.getAndSet(null) ?: return
+        Thread {
+            runCatching { conn.disconnect() }
+        }.start()
     }
 
     suspend fun fetchAvailableModels(
@@ -207,15 +210,19 @@ class RemoteLlmClient(
         messages.put(userObj)
 
         val endpoint = "$baseUrl/api/chat"
+        var activeModel = modelName
+        var allowTools = toolsJson != null && toolsJson.length() > 0
+        var retriedModel = false
+        var retriedNoTools = false
         var round = 0
         while (round < 6 && !cancelRequested.get()) {
             round++
             val payload = JSONObject()
-                .put("model", modelName)
+                .put("model", activeModel)
                 .put("messages", messages)
                 .put("stream", true)
                 .put("options", JSONObject().put("num_ctx", maxContextTokens))
-            if (toolsJson != null && toolsJson.length() > 0) {
+            if (allowTools && toolsJson != null && toolsJson.length() > 0) {
                 payload.put("tools", toolsJson)
             }
 
@@ -223,14 +230,45 @@ class RemoteLlmClient(
             activeConn.set(conn)
             val assistantText = StringBuilder()
             val pendingToolCalls = mutableListOf<Pair<String, JSONObject>>()
+            var retrySameRound = false
 
             try {
                 OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(payload.toString()) }
                 val code = conn.responseCode
                 if (code !in 200..299) {
-                    val errBody = conn.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
-                    throw IllegalStateException("Ollama HTTP $code: ${errBody.take(240)}")
+                    val errBody = runCatching {
+                        conn.errorStream?.bufferedReader()?.use { it.readText() }
+                    }.getOrNull().orEmpty()
+
+                    // Auto-fallback 1: model does not support tools -> retry without tools
+                    if (code == 400 && allowTools && !retriedNoTools &&
+                        errBody.contains("tool", ignoreCase = true)
+                    ) {
+                        allowTools = false
+                        retriedNoTools = true
+                        retrySameRound = true
+                        round--
+                    } else if (code == 404 && !retriedModel) {
+                        // Auto-fallback 2: resolve exact tag/case from /api/tags
+                        val tags = runCatching { fetchOllamaTags("$baseUrl/api/tags", apiKey) }.getOrDefault(emptyList())
+                        val needle = activeModel.lowercase(Locale.US).substringBefore(":")
+                        val matched = tags.firstOrNull { it.equals(activeModel, ignoreCase = true) }
+                            ?: tags.firstOrNull { it.lowercase(Locale.US).substringBefore(":") == needle }
+                            ?: tags.firstOrNull { it.lowercase(Locale.US).contains(needle) }
+                        if (matched != null && matched != activeModel) {
+                            activeModel = matched
+                            retriedModel = true
+                            retrySameRound = true
+                            round--
+                        } else {
+                            throw IllegalStateException("Ollama HTTP $code: ${errBody.take(240)}")
+                        }
+                    } else {
+                        throw IllegalStateException("Ollama HTTP $code: ${errBody.take(240)}")
+                    }
                 }
+
+                if (!retrySameRound)
 
                 BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
                     var line: String? = reader.readLine()
@@ -271,6 +309,7 @@ class RemoteLlmClient(
                 conn.disconnect()
             }
 
+            if (retrySameRound) continue
             if (pendingToolCalls.isEmpty() || cancelRequested.get()) break
 
             // Append assistant tool call turn and execute tools locally on device
@@ -356,7 +395,7 @@ class RemoteLlmClient(
                 OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(payload.toString()) }
                 val code = conn.responseCode
                 if (code !in 200..299) {
-                    val errBody = conn.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                    val errBody = runCatching { conn.errorStream?.bufferedReader()?.use { it.readText() } }.getOrNull().orEmpty()
                     throw IllegalStateException("API HTTP $code: ${errBody.take(240)}")
                 }
 
