@@ -36,7 +36,7 @@ class SherpaVoiceEngine {
     val isTtsReady: Boolean get() = tts != null
 
     @Synchronized
-    fun initialize(inventory: ModelInventory, numThreads: Int = 4) {
+    fun initialize(inventory: ModelInventory, numThreads: Int = 4, loadTts: Boolean = false) {
         release()
 
         // 1. Silero VAD (16 kHz, 512-sample window = 32 ms)
@@ -78,9 +78,16 @@ class SherpaVoiceEngine {
             recognizer = OfflineRecognizer(assetManager = null, config = sttConfig)
         }
 
-        // 3. Kokoro multi-lang OR VITS Offline TTS
-        // NOTE: For Japanese Kokoro (lang="ja"), omit lexicon-us-en.txt so espeak-ng Japanese frontend is used cleanly.
-        if (inventory.isTtsReady) {
+        // 3. Kokoro multi-lang OR VITS Offline TTS (only load when explicitly needed to save RAM)
+        if (loadTts) {
+            ensureTtsLoaded(inventory, numThreads)
+        }
+    }
+
+    @Synchronized
+    fun ensureTtsLoaded(inventory: ModelInventory, numThreads: Int = 4) {
+        if (tts != null || !inventory.isTtsReady) return
+        if (true) {
             val ttsModelConfig = when (inventory.ttsBackend) {
                 TtsBackendKind.KOKORO -> OfflineTtsModelConfig(
                     kokoro = OfflineTtsKokoroModelConfig(

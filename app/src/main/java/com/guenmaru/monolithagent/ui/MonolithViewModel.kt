@@ -464,8 +464,14 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     runCatching { llmManager.releaseEngine() }
                 }
             }
-        } else if (!llmManager.isReady) {
-            refreshAndInitializeModels()
+        } else {
+            if (_uiState.value.maxContextTokens > 8192) {
+                settingsRepo.saveMaxContextTokens(8192)
+                _uiState.update { it.copy(maxContextTokens = 8192) }
+            }
+            if (!llmManager.isReady) {
+                refreshAndInitializeModels()
+            }
         }
     }
 
@@ -544,6 +550,14 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         settingsRepo.saveTtsEngineMode(mode)
         voiceController.ttsEngineMode = mode
         _uiState.update { it.copy(ttsEngineMode = mode, statusBanner = "TTSエンジン: ${mode.label}") }
+        if (mode == TtsEngineMode.KOKORO && !voiceEngine.isTtsReady) {
+            val inv = _uiState.value.inventory
+            if (inv != null) {
+                viewModelScope.launch(Dispatchers.IO) {
+                    runCatching { voiceEngine.ensureTtsLoaded(inv) }
+                }
+            }
+        }
     }
 
     fun setTtsSpeakerId(speakerId: Int) {
@@ -837,10 +851,16 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 banner = "Gemma 4 (.litertlm) 未配置"
             }
 
-            runCatching {
-                voiceEngine.initialize(inv)
-            }.onFailure { err ->
-                if (banner.isEmpty()) banner = "音声エンジン初期化エラー: ${err.message}"
+            val needVoiceInit = !voiceEngine.isVadReady || !voiceEngine.isSttReady
+            val wantKokoro = stateSnap.ttsEngineMode == TtsEngineMode.KOKORO
+            if (needVoiceInit) {
+                runCatching {
+                    voiceEngine.initialize(inv, loadTts = wantKokoro)
+                }.onFailure { err ->
+                    if (banner.isEmpty()) banner = "音声エンジン初期化エラー: ${err.message}"
+                }
+            } else if (wantKokoro && !voiceEngine.isTtsReady) {
+                runCatching { voiceEngine.ensureTtsLoaded(inv) }
             }
 
             val ttsOk = androidTts.isReady || voiceEngine.isTtsReady
@@ -885,7 +905,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     recentToolLog = null
                 )
             }
-            if (llmManager.isReady) {
+            if (llmManager.isReady && !_uiState.value.isInitializing) {
                 runCatching { llmManager.resetConversation(
                     history = emptyList(),
                     systemPrompt = _uiState.value.systemPrompt,

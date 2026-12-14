@@ -111,7 +111,7 @@ class LiteRtLmEngineManager(
                         backend = backend,
                         visionBackend = visionBackend,
                         maxNumTokens = maxNumTokens,
-                        maxNumImages = if (visionBackend != null) 4 else null,
+                        maxNumImages = if (visionBackend != null) 1 else null,
                         cacheDir = cacheDir.absolutePath
                     )
                 )

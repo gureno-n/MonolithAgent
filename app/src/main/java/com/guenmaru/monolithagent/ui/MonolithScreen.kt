@@ -34,7 +34,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -209,9 +214,7 @@ private fun MonolithScreenContent(
 ) {
     val colors = LocalMonolithColors.current
     val context = LocalContext.current
-    var draftText by remember { mutableStateOf("") }
     var editingMessage by remember { mutableStateOf<ChatMessage?>(null) }
-    var showAttachMenu by remember { mutableStateOf(false) }
     var showContextDialog by remember { mutableStateOf(false) }
 
     val promptTokens = remember(state.systemPrompt) { ToolCatalog.estimateTextTokens(state.systemPrompt) + 45 }
@@ -289,14 +292,6 @@ private fun MonolithScreenContent(
         }
     }
 
-    LaunchedEffect(state.pendingDictationText) {
-        val incoming = state.pendingDictationText
-        if (!incoming.isNullOrBlank()) {
-            draftText = if (draftText.isBlank()) incoming else "$draftText $incoming"
-            viewModel.consumeDictationText()
-        }
-    }
-
     ModalNavigationDrawer(
         drawerState = drawerState,
         drawerContent = {
@@ -324,8 +319,7 @@ private fun MonolithScreenContent(
                 modifier = Modifier
                     .fillMaxSize()
                     .statusBarsPadding()
-                    .navigationBarsPadding()
-                    .imePadding()
+                    .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
             ) {
                 // Header
                 Row(
@@ -439,7 +433,7 @@ private fun MonolithScreenContent(
                     }
 
                     androidx.compose.animation.AnimatedVisibility(
-                        visible = state.messages.isEmpty() && draftText.isEmpty() && state.pendingAttachment == null,
+                        visible = state.messages.isEmpty() && state.pendingAttachment == null,
                         enter = fadeIn(),
                         exit = fadeOut(),
                         modifier = Modifier
@@ -513,172 +507,24 @@ private fun MonolithScreenContent(
 
                 HorizontalDivider(color = colors.border, thickness = 1.dp)
 
-                // Bottom Input Bar
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(colors.surface)
-                        .padding(horizontal = 10.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    // Left Mic Button: Voice Dictation Mode (Speech-to-Text into input field)
-                    Box(
-                        modifier = Modifier
-                            .size(42.dp)
-                            .clip(CircleShape)
-                            .background(if (state.isDictating) colors.accentPrimary else colors.buttonSurface)
-                            .clickable {
-                                if (!hasAudioPermission) {
-                                    onRequestAudioPermission()
-                                } else {
-                                    viewModel.toggleDictation(true)
-                                }
-                            },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = if (state.isDictating) Icons.Default.Stop else Icons.Default.Mic,
-                            contentDescription = "音声入力",
-                            tint = if (state.isDictating) colors.bg else colors.textPrimary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-
-                    // Image & File Attachment Button
-                    Box {
-                        Box(
-                            modifier = Modifier
-                                .size(42.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    if (state.pendingAttachment != null) colors.chipSelectedBg else colors.buttonSurface
-                                )
-                                .border(
-                                    1.dp,
-                                    if (state.pendingAttachment != null) colors.accentPrimary.copy(alpha = 0.6f) else Color.Transparent,
-                                    CircleShape
-                                )
-                                .clickable { showAttachMenu = true },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.AttachFile,
-                                contentDescription = "添付",
-                                tint = if (state.pendingAttachment != null) colors.accentPrimary else colors.textPrimary,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-
-                        DropdownMenu(
-                            expanded = showAttachMenu,
-                            onDismissRequest = { showAttachMenu = false },
-                            modifier = Modifier.background(colors.surface)
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text("画像", color = colors.textPrimary, fontSize = 13.sp) },
-                                leadingIcon = {
-                                    Icon(Icons.Default.Image, contentDescription = null, tint = colors.accentPrimary, modifier = Modifier.size(18.dp))
-                                },
-                                onClick = {
-                                    showAttachMenu = false
-                                    imagePickerLauncher.launch("image/*")
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("ファイル", color = colors.textPrimary, fontSize = 13.sp) },
-                                leadingIcon = {
-                                    Icon(Icons.Default.Description, contentDescription = null, tint = colors.accentSecondary, modifier = Modifier.size(18.dp))
-                                },
-                                onClick = {
-                                    showAttachMenu = false
-                                    filePickerLauncher.launch(arrayOf("*/*"))
-                                }
-                            )
-                        }
-                    }
-
-                    OutlinedTextField(
-                        value = draftText,
-                        onValueChange = { draftText = it },
-                        modifier = Modifier.weight(1f),
-                        placeholder = { Text("入力...", color = colors.textSecondary, fontSize = 14.sp) },
-                        singleLine = false,
-                        maxLines = 4,
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = colors.textPrimary,
-                            unfocusedTextColor = colors.textPrimary,
-                            focusedBorderColor = colors.accentPrimary,
-                            unfocusedBorderColor = colors.border,
-                            cursorColor = colors.accentPrimary
-                        ),
-                        shape = RoundedCornerShape(12.dp)
-                    )
-
-                    val hasDraftOrAttachment = draftText.isNotBlank() || state.pendingAttachment != null
-                    val canSend = state.llmReady && hasDraftOrAttachment
-                    if (state.isGenerating) {
-                        Box(
-                            modifier = Modifier
-                                .size(42.dp)
-                                .clip(CircleShape)
-                                .background(colors.accentDanger.copy(alpha = 0.18f))
-                                .border(1.dp, colors.accentDanger.copy(alpha = 0.6f), CircleShape)
-                                .clickable { viewModel.stopGeneration() },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(Icons.Default.Stop, contentDescription = "停止", tint = colors.accentDanger, modifier = Modifier.size(20.dp))
-                        }
-                    } else if (hasDraftOrAttachment) {
-                        Box(
-                            modifier = Modifier
-                                .size(42.dp)
-                                .clip(CircleShape)
-                                .background(if (canSend) colors.accentPrimary else colors.buttonSurface)
-                                .clickable(enabled = canSend) {
-                                    val toSend = draftText
-                                    draftText = ""
-                                    viewModel.sendUserMessage(toSend, InteractionMode.TEXT)
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                Icons.AutoMirrored.Filled.Send,
-                                contentDescription = "送信",
-                                tint = if (canSend) colors.bg else colors.textSecondary,
-                                modifier = Modifier.size(19.dp)
-                            )
-                        }
-                    } else {
-                        // Gemini-style Real-Time Live Conversation Button when input is empty
-                        Box(
-                            modifier = Modifier
-                                .size(42.dp)
-                                .clip(CircleShape)
-                                .background(if (state.isVoiceModeActive) colors.accentSecondary else colors.buttonSurface)
-                                .border(
-                                    1.dp,
-                                    if (state.isVoiceModeActive) colors.accentSecondary else colors.border,
-                                    CircleShape
-                                )
-                                .clickable {
-                                    if (!hasAudioPermission) {
-                                        onRequestAudioPermission()
-                                    } else {
-                                        viewModel.toggleVoiceMode(true)
-                                    }
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.GraphicEq,
-                                contentDescription = "リアルタイム会話",
-                                tint = if (state.isVoiceModeActive) colors.bg else colors.textPrimary,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                    }
-                }
+                // Bottom Input Bar (isolated composable to prevent full-screen recomposition on typing/IME)
+                ChatInputBar(
+                    isDictating = state.isDictating,
+                    hasPendingAttachment = state.pendingAttachment != null,
+                    isGenerating = state.isGenerating,
+                    llmReady = state.llmReady,
+                    isVoiceModeActive = state.isVoiceModeActive,
+                    pendingDictationText = state.pendingDictationText,
+                    hasAudioPermission = hasAudioPermission,
+                    onConsumeDictationText = { viewModel.consumeDictationText() },
+                    onRequestAudioPermission = onRequestAudioPermission,
+                    onToggleDictation = { viewModel.toggleDictation(true) },
+                    onPickImage = { imagePickerLauncher.launch("image/*") },
+                    onPickFile = { filePickerLauncher.launch(arrayOf("*/*")) },
+                    onStopGeneration = { viewModel.stopGeneration() },
+                    onSendMessage = { text -> viewModel.sendUserMessage(text, InteractionMode.TEXT) },
+                    onToggleVoiceMode = { viewModel.toggleVoiceMode(true) }
+                )
             }
         }
     }
@@ -1833,6 +1679,201 @@ private fun HermesLoadingIndicator(statusText: String) {
                 fontSize = 10.sp,
                 fontFamily = FontFamily.Monospace
             )
+        }
+    }
+}
+
+@Composable
+private fun ChatInputBar(
+    isDictating: Boolean,
+    hasPendingAttachment: Boolean,
+    isGenerating: Boolean,
+    llmReady: Boolean,
+    isVoiceModeActive: Boolean,
+    pendingDictationText: String?,
+    hasAudioPermission: Boolean,
+    onConsumeDictationText: () -> Unit,
+    onRequestAudioPermission: () -> Unit,
+    onToggleDictation: () -> Unit,
+    onPickImage: () -> Unit,
+    onPickFile: () -> Unit,
+    onStopGeneration: () -> Unit,
+    onSendMessage: (String) -> Unit,
+    onToggleVoiceMode: () -> Unit
+) {
+    val colors = LocalMonolithColors.current
+    var draftText by remember { mutableStateOf("") }
+    var showAttachMenu by remember { mutableStateOf(false) }
+
+    LaunchedEffect(pendingDictationText) {
+        if (!pendingDictationText.isNullOrBlank()) {
+            draftText = if (draftText.isBlank()) pendingDictationText else "$draftText $pendingDictationText"
+            onConsumeDictationText()
+        }
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colors.surface)
+            .padding(horizontal = 10.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        // Left Mic Button: Voice Dictation Mode
+        Box(
+            modifier = Modifier
+                .size(42.dp)
+                .clip(CircleShape)
+                .background(if (isDictating) colors.accentPrimary else colors.buttonSurface)
+                .clickable {
+                    if (!hasAudioPermission) {
+                        onRequestAudioPermission()
+                    } else {
+                        onToggleDictation()
+                    }
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = if (isDictating) Icons.Default.Stop else Icons.Default.Mic,
+                contentDescription = "音声入力",
+                tint = if (isDictating) colors.bg else colors.textPrimary,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+
+        // Image & File Attachment Button
+        Box {
+            Box(
+                modifier = Modifier
+                    .size(42.dp)
+                    .clip(CircleShape)
+                    .background(
+                        if (hasPendingAttachment) colors.chipSelectedBg else colors.buttonSurface
+                    )
+                    .border(
+                        1.dp,
+                        if (hasPendingAttachment) colors.accentPrimary.copy(alpha = 0.6f) else Color.Transparent,
+                        CircleShape
+                    )
+                    .clickable { showAttachMenu = true },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.AttachFile,
+                    contentDescription = "添付",
+                    tint = if (hasPendingAttachment) colors.accentPrimary else colors.textPrimary,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+
+            DropdownMenu(
+                expanded = showAttachMenu,
+                onDismissRequest = { showAttachMenu = false },
+                modifier = Modifier.background(colors.surface)
+            ) {
+                DropdownMenuItem(
+                    text = { Text("画像", color = colors.textPrimary, fontSize = 13.sp) },
+                    leadingIcon = {
+                        Icon(Icons.Default.Image, contentDescription = null, tint = colors.accentPrimary, modifier = Modifier.size(18.dp))
+                    },
+                    onClick = {
+                        showAttachMenu = false
+                        onPickImage()
+                    }
+                )
+                DropdownMenuItem(
+                    text = { Text("ファイル", color = colors.textPrimary, fontSize = 13.sp) },
+                    leadingIcon = {
+                        Icon(Icons.Default.Description, contentDescription = null, tint = colors.accentSecondary, modifier = Modifier.size(18.dp))
+                    },
+                    onClick = {
+                        showAttachMenu = false
+                        onPickFile()
+                    }
+                )
+            }
+        }
+
+        OutlinedTextField(
+            value = draftText,
+            onValueChange = { draftText = it },
+            modifier = Modifier.weight(1f),
+            placeholder = { Text("入力...", color = colors.textSecondary, fontSize = 14.sp) },
+            singleLine = false,
+            maxLines = 4,
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedTextColor = colors.textPrimary,
+                unfocusedTextColor = colors.textPrimary,
+                focusedBorderColor = colors.accentPrimary,
+                unfocusedBorderColor = colors.border,
+                cursorColor = colors.accentPrimary
+            ),
+            shape = RoundedCornerShape(12.dp)
+        )
+
+        val hasDraftOrAttachment = draftText.isNotBlank() || hasPendingAttachment
+        val canSend = llmReady && hasDraftOrAttachment
+        if (isGenerating) {
+            Box(
+                modifier = Modifier
+                    .size(42.dp)
+                    .clip(CircleShape)
+                    .background(colors.accentDanger.copy(alpha = 0.18f))
+                    .border(1.dp, colors.accentDanger.copy(alpha = 0.6f), CircleShape)
+                    .clickable { onStopGeneration() },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Default.Stop, contentDescription = "停止", tint = colors.accentDanger, modifier = Modifier.size(20.dp))
+            }
+        } else if (hasDraftOrAttachment) {
+            Box(
+                modifier = Modifier
+                    .size(42.dp)
+                    .clip(CircleShape)
+                    .background(if (canSend) colors.accentPrimary else colors.buttonSurface)
+                    .clickable(enabled = canSend) {
+                        val toSend = draftText
+                        draftText = ""
+                        onSendMessage(toSend)
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.AutoMirrored.Filled.Send,
+                    contentDescription = "送信",
+                    tint = if (canSend) colors.bg else colors.textSecondary,
+                    modifier = Modifier.size(19.dp)
+                )
+            }
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(42.dp)
+                    .clip(CircleShape)
+                    .background(if (isVoiceModeActive) colors.accentSecondary else colors.buttonSurface)
+                    .border(
+                        1.dp,
+                        if (isVoiceModeActive) colors.accentSecondary else colors.border,
+                        CircleShape
+                    )
+                    .clickable {
+                        if (!hasAudioPermission) {
+                            onRequestAudioPermission()
+                        } else {
+                            onToggleVoiceMode()
+                        }
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.GraphicEq,
+                    contentDescription = "リアルタイム会話",
+                    tint = if (isVoiceModeActive) colors.bg else colors.textPrimary,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
         }
     }
 }
