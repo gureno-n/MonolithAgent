@@ -43,11 +43,12 @@ object ToolCatalog {
         ToolDescriptor("listFiles", "一覧", "ファイル", "ディレクトリ一覧", 85),
         ToolDescriptor("readTextFile", "読込", "ファイル", "テキスト読込", 105),
         ToolDescriptor("writeTextFile", "書込", "ファイル", "テキスト書込", 125),
-        ToolDescriptor("createDirectory", "作成", "ファイル", "フォルダ作成", 85),
-        ToolDescriptor("moveFileOrFolder", "移動", "ファイル", "単一移動・改名", 115),
-        ToolDescriptor("moveMultiple", "一括移動", "ファイル", "複数アイテム移動", 115),
+        ToolDescriptor("runShell", "シェル", "システム", "内部ストレージでsh実行", 110, defaultEnabled = true),
+        ToolDescriptor("createDirectory", "作成", "ファイル", "フォルダ作成", 85, defaultEnabled = false),
+        ToolDescriptor("moveFileOrFolder", "移動", "ファイル", "単一移動・改名", 115, defaultEnabled = false),
+        ToolDescriptor("moveMultiple", "一括移動", "ファイル", "複数アイテム移動", 115, defaultEnabled = false),
         ToolDescriptor("copyFileOrFolder", "コピー", "ファイル", "コピー", 105, defaultEnabled = false),
-        ToolDescriptor("searchFiles", "検索", "ファイル", "ファイル名検索", 105),
+        ToolDescriptor("searchFiles", "検索", "ファイル", "ファイル名検索", 105, defaultEnabled = false),
         ToolDescriptor("deleteFile", "削除", "ファイル", "ファイル削除", 85, defaultEnabled = false),
         ToolDescriptor("copyToClipboard", "クリップ書込", "システム", "クリップボード書込", 80, defaultEnabled = false),
         ToolDescriptor("readClipboard", "クリップ読込", "システム", "クリップボード読込", 75, defaultEnabled = false),
@@ -106,7 +107,19 @@ class AppSettingsRepository(context: Context) {
             .getOrDefault(TtsEngineMode.ANDROID)
 
         val savedTools = prefs.getStringSet(KEY_ENABLED_TOOLS, null)
-        val tools = savedTools?.toSet() ?: ToolCatalog.defaultEnabledIds
+        val migratedShell = prefs.getBoolean(KEY_TOOL_DEFAULTS_V2, false)
+        val tools = if (!migratedShell) {
+            val base = savedTools?.toMutableSet() ?: ToolCatalog.defaultEnabledIds.toMutableSet()
+            base.add("runShell")
+            base.removeAll(setOf("createDirectory", "moveFileOrFolder", "moveMultiple", "searchFiles"))
+            prefs.edit()
+                .putStringSet(KEY_ENABLED_TOOLS, HashSet(base))
+                .putBoolean(KEY_TOOL_DEFAULTS_V2, true)
+                .apply()
+            base.toSet()
+        } else {
+            savedTools?.toSet() ?: ToolCatalog.defaultEnabledIds
+        }
 
         val savedPrompt = prefs.getString(KEY_SYSTEM_PROMPT, null)
         val prompt = if (savedPrompt.isNullOrBlank()) DEFAULT_SYSTEM_PROMPT else savedPrompt
@@ -238,6 +251,7 @@ class AppSettingsRepository(context: Context) {
         private const val KEY_EXPORT_FOLDER_PATH = "export_folder_path"
         private const val KEY_ARCHIVE_FOLDER_PATH = "archive_folder_path"
         private const val KEY_DRAFT_TEXT = "draft_text"
+        private const val KEY_TOOL_DEFAULTS_V2 = "tool_defaults_v2"
 
         const val LOCAL_DEFAULT_MODEL_ID = "local:default"
         const val DEFAULT_REMOTE_URL = "http://192.168.1.10:11434"
@@ -254,8 +268,7 @@ class AppSettingsRepository(context: Context) {
             あなたは Galaxy 端末上で動作するパーソナルAI「MonolithAgent」です。
             - ユーザーには日本語で簡潔かつ的確に返答してください。
             - [VOICE_MODE] が先頭に付いた発話には、読み上げに適した自然な日本語の口語で 1〜3 文以内に短く答えてください。返答に [VOICE_MODE] というタグや記号・箇条書きは絶対に含めないでください。
-            - ファイル・フォルダ操作には Termux ではなく有効化された内部ストレージツールを使ってください。
-            - 2つ以上のファイルやフォルダを移動するときは、moveMultiple が有効なら1回にまとめて移動してください。
+            - ファイル・フォルダの移動・コピー・一括操作・検索・削除・フォルダ作成には runShell（作業ディレクトリ /storage/emulated/0）を優先して使い、テキストの読み書きには readTextFile / writeTextFile を使ってください。
         """.trimIndent()
     }
 }

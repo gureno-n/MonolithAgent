@@ -3,7 +3,11 @@ package com.guenmaru.monolithagent.tools
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Intent
+import android.content.IntentFilter
+import androidx.core.content.ContextCompat
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -55,6 +59,7 @@ object MonolithToolRegistry {
         if ("copyToClipboard" in enabledToolIds) result += CopyClipboardTool(core)
         if ("readClipboard" in enabledToolIds) result += ReadClipboardTool(core)
         if ("openUrl" in enabledToolIds) result += OpenUrlTool(core)
+        if ("runShell" in enabledToolIds) result += ShellTool(core)
         if ("runTermuxCommand" in enabledToolIds) result += TermuxTool(core)
         return result
     }
@@ -165,11 +170,18 @@ class OpenUrlTool(private val core: MonolithToolCore) : ToolSet {
     ): Map<String, Any> = core.openUrl(url)
 }
 
+class ShellTool(private val core: MonolithToolCore) : ToolSet {
+    @Tool(description = "Run a shell command (/system/bin/sh) with working directory /storage/emulated/0 and return stdout, stderr, and exitCode. Use for mv, cp, mkdir -p, find, rm, grep, ls, etc.")
+    fun runShell(
+        @ToolParam(description = "Shell command to execute in /storage/emulated/0, e.g. 'mkdir -p Pictures && mv Download/*.png Pictures/'.") command: String
+    ): Map<String, Any> = core.runShell(command)
+}
+
 class TermuxTool(private val core: MonolithToolCore) : ToolSet {
-    @Tool(description = "Run a command inside Termux via RUN_COMMAND intent (requires Termux allow-external-apps=true).")
+    @Tool(description = "Run a command inside Termux and wait for stdout, stderr, and exitCode (requires Termux allow-external-apps=true). You may pass either an executable path + argumentsCsv, or a shell command string directly in commandPath with empty argumentsCsv.")
     fun runTermuxCommand(
-        @ToolParam(description = "Absolute executable path inside Termux, e.g. /data/data/com.termux/files/usr/bin/bash") commandPath: String,
-        @ToolParam(description = "Comma-separated command arguments, e.g. -c,date") argumentsCsv: String
+        @ToolParam(description = "Termux executable path (e.g. /data/data/com.termux/files/usr/bin/python) OR a bash command string (e.g. 'python3 --version').") commandPath: String,
+        @ToolParam(description = "Optional comma-separated arguments (leave empty when passing a full bash command in commandPath).") argumentsCsv: String
     ): Map<String, Any> = core.runTermuxCommand(commandPath, argumentsCsv)
 }
 
@@ -786,21 +798,167 @@ class MonolithToolCore(
         }
     }
 
-    fun runTermuxCommand(commandPath: String, argumentsCsv: String): Map<String, Any> {
+    fun runShell(command: String): Map<String, Any> {
+        val cmd = command.trim()
+        if (cmd.isEmpty()) return mapOf("status" to "error", "message" to "command is empty")
+        if (!hasStorageAccess()) {
+            onToolLog("runShell -> PERMISSION_REQUIRED")
+            return permissionDeniedResult()
+        }
         return try {
-            val args = if (argumentsCsv.isBlank()) emptyArray() else argumentsCsv.split(",").map { it.trim() }.toTypedArray()
+            val pb = ProcessBuilder("/system/bin/sh", "-c", cmd).apply {
+                directory(storageRoot)
+            }
+            val proc = pb.start()
+            val outBuf = StringBuilder()
+            val errBuf = StringBuilder()
+            val tOut = Thread {
+                runCatching {
+                    proc.inputStream.bufferedReader(Charsets.UTF_8).use { r ->
+                        val buf = CharArray(2048)
+                        while (true) {
+                            val n = r.read(buf)
+                            if (n <= 0) break
+                            if (outBuf.length < 8000) outBuf.append(buf, 0, n)
+                        }
+                    }
+                }
+            }.apply { start() }
+            val tErr = Thread {
+                runCatching {
+                    proc.errorStream.bufferedReader(Charsets.UTF_8).use { r ->
+                        val buf = CharArray(2048)
+                        while (true) {
+                            val n = r.read(buf)
+                            if (n <= 0) break
+                            if (errBuf.length < 4000) errBuf.append(buf, 0, n)
+                        }
+                    }
+                }
+            }.apply { start() }
+
+            val finished = proc.waitFor(20, TimeUnit.SECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+                tOut.join(500)
+                tErr.join(500)
+                onToolLog("runShell(${cmd.take(36)}) -> TIMEOUT")
+                return mapOf(
+                    "status" to "timeout",
+                    "exitCode" to -1,
+                    "stdout" to outBuf.toString().take(6000),
+                    "stderr" to "Command timed out after 20s"
+                )
+            }
+            tOut.join(1000)
+            tErr.join(1000)
+            val exitCode = proc.exitValue()
+            val stdout = outBuf.toString().take(6000)
+            val stderr = errBuf.toString().take(3000)
+            onToolLog("runShell(${cmd.take(36)}) -> exit=$exitCode")
+            mapOf(
+                "status" to if (exitCode == 0) "ok" else "error",
+                "exitCode" to exitCode,
+                "stdout" to stdout,
+                "stderr" to stderr
+            )
+        } catch (t: Throwable) {
+            onToolLog("runShell -> ERR: ${t.message}")
+            mapOf("status" to "error", "message" to (t.message ?: "shell execution failed"))
+        }
+    }
+
+    fun runTermuxCommand(commandPath: String, argumentsCsv: String): Map<String, Any> {
+        val rawPath = commandPath.trim()
+        if (rawPath.isEmpty()) {
+            return mapOf("status" to "error", "message" to "commandPath is empty")
+        }
+        val (execPath, args) = if (rawPath.startsWith("/")) {
+            val parsedArgs = if (argumentsCsv.isBlank()) {
+                emptyArray()
+            } else {
+                argumentsCsv.split(",").map { it.trim() }.toTypedArray()
+            }
+            rawPath to parsedArgs
+        } else {
+            val fullCmd = if (argumentsCsv.isBlank()) rawPath else "$rawPath $argumentsCsv"
+            "/data/data/com.termux/files/usr/bin/bash" to arrayOf("-lc", fullCmd)
+        }
+
+        val reqId = (System.nanoTime() and 0x7FFFFFFF).toInt()
+        val resultAction = "com.guenmaru.monolithagent.TERMUX_RESULT_$reqId"
+        val latch = CountDownLatch(1)
+        val resultRef = AtomicReference<Map<String, Any>?>(null)
+
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, resIntent: Intent?) {
+                val bundle = resIntent?.getBundleExtra("result")
+                if (bundle != null) {
+                    val stdout = bundle.getString("stdout", "").orEmpty().take(6000)
+                    val stderr = bundle.getString("stderr", "").orEmpty().take(3000)
+                    val exitCode = bundle.getInt("exitCode", -1)
+                    val errCode = bundle.getInt("err", 0)
+                    val errMsg = bundle.getString("errmsg", "").orEmpty()
+                    val status = when {
+                        errCode != 0 || errMsg.isNotBlank() -> "error"
+                        exitCode == 0 -> "ok"
+                        else -> "error"
+                    }
+                    resultRef.set(
+                        buildMap {
+                            put("status", status)
+                            put("exitCode", exitCode)
+                            put("stdout", stdout)
+                            put("stderr", stderr)
+                            if (errMsg.isNotBlank()) put("message", errMsg)
+                        }
+                    )
+                } else {
+                    resultRef.set(mapOf("status" to "ok", "message" to "Completed (no result bundle)"))
+                }
+                latch.countDown()
+            }
+        }
+
+        return try {
+            ContextCompat.registerReceiver(
+                appContext,
+                receiver,
+                IntentFilter(resultAction),
+                ContextCompat.RECEIVER_EXPORTED
+            )
+            val callbackIntent = Intent(resultAction).setPackage(appContext.packageName)
+            val piFlags = PendingIntent.FLAG_ONE_SHOT or
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+            val pendingIntent = PendingIntent.getBroadcast(appContext, reqId, callbackIntent, piFlags)
+
             val intent = Intent("com.termux.RUN_COMMAND").apply {
                 setClassName("com.termux", "com.termux.app.RunCommandService")
-                putExtra("com.termux.RUN_COMMAND_PATH", commandPath)
+                putExtra("com.termux.RUN_COMMAND_PATH", execPath)
                 putExtra("com.termux.RUN_COMMAND_ARGUMENTS", args)
+                putExtra("com.termux.RUN_COMMAND_WORKDIR", storageRoot.absolutePath)
                 putExtra("com.termux.RUN_COMMAND_BACKGROUND", true)
+                putExtra("com.termux.RUN_COMMAND_PENDING_INTENT", pendingIntent)
             }
             appContext.startService(intent)
-            onToolLog("runTermuxCommand($commandPath) -> DISPATCHED")
-            mapOf("status" to "dispatched", "commandPath" to commandPath)
+
+            val completed = latch.await(25, TimeUnit.SECONDS)
+            if (completed) {
+                val res = resultRef.get() ?: mapOf("status" to "ok")
+                onToolLog("runTermux(${rawPath.take(32)}) -> ${res["status"]} (exit=${res["exitCode"] ?: "-"})")
+                res
+            } else {
+                onToolLog("runTermux(${rawPath.take(32)}) -> TIMEOUT")
+                mapOf(
+                    "status" to "timeout",
+                    "message" to "Termuxからの応答が25秒以内に返りませんでした（~/.termux/termux.properties に allow-external-apps=true が設定されているか確認してください）"
+                )
+            }
         } catch (t: Throwable) {
-            onToolLog("runTermuxCommand($commandPath) -> ERR: ${t.message}")
+            onToolLog("runTermux(${rawPath.take(32)}) -> ERR: ${t.message}")
             mapOf("status" to "error", "message" to (t.message ?: "Termux launch failed"))
+        } finally {
+            runCatching { appContext.unregisterReceiver(receiver) }
         }
     }
 }

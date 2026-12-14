@@ -871,6 +871,7 @@ class RemoteLlmClient(
             "copyToClipboard" -> core.copyToClipboard(args.optString("text"))
             "readClipboard" -> core.readClipboard()
             "openUrl" -> core.openUrl(args.optString("url"))
+            "runShell" -> core.runShell(args.optString("command"))
             "runTermuxCommand" -> core.runTermuxCommand(args.optString("commandPath"), args.optString("argumentsCsv"))
             else -> mapOf("status" to "error", "message" to "Unknown tool: $name")
         }
@@ -912,6 +913,7 @@ class RemoteLlmClient(
         addTool("copyToClipboard", "Copy text to Android clipboard.", JSONObject().put("text", prop("string", "Text to copy")), listOf("text"))
         addTool("readClipboard", "Read text from Android clipboard.", JSONObject(), emptyList())
         addTool("openUrl", "Open https URL in Android browser.", JSONObject().put("url", prop("string", "https URL")), listOf("url"))
+        addTool("runShell", "Run shell command (/system/bin/sh) in /storage/emulated/0.", JSONObject().put("command", prop("string", "Shell command")), listOf("command"))
         addTool("runTermuxCommand", "Run command in Termux.", JSONObject().put("commandPath", prop("string", "Executable path")).put("argumentsCsv", prop("string", "CSV args")), listOf("commandPath"))
         return arr
     }

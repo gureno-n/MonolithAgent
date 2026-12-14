@@ -373,6 +373,7 @@ class LiteRtLmEngineManager(
 
             val threshold = (activeMaxTokens * 0.80f).toInt()
             var midCompactionCount = 0
+            var toolParseRetries = 0
             var round = 0
 
             while (round < 8 && !cancelRequested.get()) {
@@ -380,32 +381,48 @@ class LiteRtLmEngineManager(
                 val roundText = StringBuilder()
                 val pendingToolCalls = mutableListOf<ToolCall>()
 
-                activeConv.sendMessageAsync(
-                    nextMessage,
-                    emptyMap(),
-                    null,
-                    null,
-                    null,
-                    null,
-                    thinkingConfig,
-                    null,
-                    toolChoice
-                )
-                    .catch { throw it }
-                    .collect { msg: Message ->
-                        val thoughtChunk = msg.channels["thought"].orEmpty()
-                        if (thoughtChunk.isNotEmpty()) {
-                            onThoughtDelta(thoughtChunk)
+                val roundResult = runCatching {
+                    activeConv.sendMessageAsync(
+                        nextMessage,
+                        emptyMap(),
+                        null,
+                        null,
+                        null,
+                        null,
+                        thinkingConfig,
+                        null,
+                        toolChoice
+                    )
+                        .catch { throw it }
+                        .collect { msg: Message ->
+                            val thoughtChunk = msg.channels["thought"].orEmpty()
+                            if (thoughtChunk.isNotEmpty()) {
+                                onThoughtDelta(thoughtChunk)
+                            }
+                            val textChunk = extractText(msg)
+                            if (textChunk.isNotEmpty()) {
+                                roundText.append(textChunk)
+                                onTextDelta(textChunk)
+                            }
+                            if (msg.toolCalls.isNotEmpty()) {
+                                pendingToolCalls.addAll(msg.toolCalls)
+                            }
                         }
-                        val textChunk = extractText(msg)
-                        if (textChunk.isNotEmpty()) {
-                            roundText.append(textChunk)
-                            onTextDelta(textChunk)
-                        }
-                        if (msg.toolCalls.isNotEmpty()) {
-                            pendingToolCalls.addAll(msg.toolCalls)
-                        }
+                }
+                if (roundResult.isFailure) {
+                    val err = roundResult.exceptionOrNull()!!
+                    val msgStr = err.message.orEmpty()
+                    if (toolParseRetries < 1 && !cancelRequested.get() &&
+                        (msgStr.contains("parse tool calls", ignoreCase = true) ||
+                            msgStr.contains("parse FC tool calls", ignoreCase = true))
+                    ) {
+                        toolParseRetries++
+                        onToolLog("↻ ツール構文エラーを自動リトライ")
+                        nextMessage = Message.user("直前のツール呼び出し構文が不正でした。正しいツール名と引数形式で1つずつやり直してください。")
+                        continue
                     }
+                    throw err
+                }
 
                 if (roundText.isNotBlank()) {
                     turnTrace.appendLine("Assistant: ${roundText.toString().replace("\n", " ").take(500)}")
