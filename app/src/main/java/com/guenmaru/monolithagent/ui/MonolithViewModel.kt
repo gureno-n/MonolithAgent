@@ -1299,8 +1299,15 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             }
 
             result.onFailure { err ->
+                val isCancel = err is kotlinx.coroutines.CancellationException ||
+                    err.message.orEmpty().contains("cancelled", ignoreCase = true) ||
+                    err.message.orEmpty().contains("canceled", ignoreCase = true)
                 updateAssistantMessage(assistantMsg.id) { msg ->
-                    val errText = if (msg.text.isBlank()) "エラー: ${err.message}" else msg.text
+                    val errText = when {
+                        isCancel -> msg.text
+                        msg.text.isBlank() -> "エラー: ${err.message}"
+                        else -> msg.text
+                    }
                     msg.copy(text = errText, isStreaming = false, statusText = "")
                 }
             }.onSuccess {
@@ -1321,9 +1328,11 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     msg.copy(text = errText, isStreaming = false, statusText = "")
                 }
             } finally {
-                AgentForegroundService.stop(getApplication())
-                activeAssistantMsgId = null
-                _uiState.update { it.copy(isGenerating = false) }
+                if (activeAssistantMsgId == assistantMsg.id) {
+                    AgentForegroundService.stop(getApplication())
+                    activeAssistantMsgId = null
+                    _uiState.update { it.copy(isGenerating = false) }
+                }
                 persistActiveSession()
                 checkAutoCompaction()
             }

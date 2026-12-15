@@ -19,6 +19,9 @@ import com.guenmaru.monolithagent.R
 /**
  * Keeps CPU & network sockets active while MonolithAgent is executing a task
  * in the background (screen off or switched to another app).
+ *
+ * Guarantees startForeground() is always invoked even if stop() races with
+ * Context.startForegroundService() (prevents ForegroundServiceDidNotStartInTimeException).
  */
 class AgentForegroundService : Service() {
 
@@ -26,29 +29,40 @@ class AgentForegroundService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onCreate() {
+        super.onCreate()
+        promoteToForeground("タスク実行中...")
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
+        val statusText = intent?.getStringExtra(EXTRA_STATUS)?.takeIf { it.isNotBlank() }
+            ?: "バックグラウンドでタスクを実行中..."
+        promoteToForeground(statusText)
+
+        if (intent?.action == ACTION_STOP || pendingStop) {
             stopSelfCleanly()
             return START_NOT_STICKY
         }
 
-        ensureChannel()
-        val statusText = intent?.getStringExtra(EXTRA_STATUS)?.takeIf { it.isNotBlank() }
-            ?: "バックグラウンドでタスクを実行中..."
-        val notification = buildNotification(statusText)
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
-        }
-
         acquireWakeLockIfNeeded()
         return START_NOT_STICKY
+    }
+
+    private fun promoteToForeground(statusText: String) {
+        ensureChannel()
+        val notification = buildNotification(statusText)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            isForegroundStarted = true
+        }
     }
 
     private fun acquireWakeLockIfNeeded() {
@@ -71,6 +85,8 @@ class AgentForegroundService : Service() {
     }
 
     private fun stopSelfCleanly() {
+        pendingStop = false
+        isActive = false
         releaseWakeLock()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -78,10 +94,14 @@ class AgentForegroundService : Service() {
             @Suppress("DEPRECATION")
             stopForeground(true)
         }
+        isForegroundStarted = false
         stopSelf()
     }
 
     override fun onDestroy() {
+        isForegroundStarted = false
+        isActive = false
+        pendingStop = false
         releaseWakeLock()
         super.onDestroy()
     }
@@ -135,7 +155,19 @@ class AgentForegroundService : Service() {
         @Volatile
         private var isActive = false
 
+        @Volatile
+        private var isForegroundStarted = false
+
+        @Volatile
+        private var pendingStop = false
+
         fun start(context: Context, statusText: String = "タスク実行中...") {
+            pendingStop = false
+            if (isForegroundStarted) {
+                isActive = true
+                updateStatus(context, statusText)
+                return
+            }
             isActive = true
             runCatching {
                 val intent = Intent(context.applicationContext, AgentForegroundService::class.java).apply {
@@ -147,7 +179,7 @@ class AgentForegroundService : Service() {
         }
 
         fun updateStatus(context: Context, statusText: String) {
-            if (!isActive) return
+            if (!isActive || !isForegroundStarted) return
             runCatching {
                 val nm = context.applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                 val openIntent = Intent(context.applicationContext, MainActivity::class.java).apply {
@@ -174,8 +206,14 @@ class AgentForegroundService : Service() {
         }
 
         fun stop(context: Context) {
-            if (!isActive) return
+            if (!isActive && !isForegroundStarted) return
             isActive = false
+            if (!isForegroundStarted) {
+                // Service start is still in flight; defer stop until onStartCommand() calls startForeground()
+                pendingStop = true
+                return
+            }
+            pendingStop = false
             runCatching {
                 val intent = Intent(context.applicationContext, AgentForegroundService::class.java).apply {
                     action = ACTION_STOP
