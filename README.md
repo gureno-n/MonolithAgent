@@ -1,23 +1,25 @@
-# Monolith Agent (`com.guenmaru.monolithagent`)
+# MonolithAgent (`com.guenmaru.monolithagent`)
 
-Galaxy S26 Ultra 単体完結型のオンデバイス AI エージェント（Kotlin / Jetpack Compose）。
-**LiteRT-LM（LLM推論）** と **sherpa-onnx（VAD + STT + TTS）** の 2 ライブラリ構成で、クラウド非依存のローカルテキスト・音声対話と内部ストレージ操作を実現します。
+Android（Kotlin / Jetpack Compose）向けのローカル＆リモート対応 AI エージェントアプリです。  
+**LiteRT-LM（オンデバイス LLM 推論）**、**Remote LLM（Ollama / OpenAI 互換 API）**、**sherpa-onnx（VAD + STT + TTS）** を統合し、テキスト・音声のデュアル対話と端末内ファイル・Web 検索・シェル操作を実行できます。
 
-## 主な機能（v0.3.0）
-- **オンデバイス LLM**: `LiteRT-LM 0.20.1` + Gemma 4 E4B（GPU 推論・CPU フォールバック）
-- **コンテキスト上限切替**: `4K / 8K / 16K`（`maxNumTokens`）を設定画面・ヘッダーチップから即時切替
+## 主な機能（v0.10.0）
+- **ハイブリッド LLM バックエンド**:
+  - **Local（オンデバイス）**: `LiteRT-LM 0.20.1` + Gemma 4 E4B（GPU 推論・CPU フォールバック、`4K / 8K / 16K` コンテキスト切替、Thinking 予算制御・ネイティブ履歴注入対応）
+  - **Remote（自宅 PC / サーバー）**: Ollama ネイティブ API / OpenAI 互換エンドポイント対応（SSE ストリーミング・Tool Calling・コンテキスト上限指定）
 - **モード自動切替**:
-  - **テキストモード**: `Thinking ON` + Function Calling（`ToolChoice.Auto`）
-  - **音声モード**: `Thinking OFF` + 短文口語プロンプト（`ToolChoice.None`）
-- **フルデュプレックス音声パイプライン**: `AudioRecord` (16kHz / `VOICE_COMMUNICATION`) → Silero VAD → SenseVoiceSmall → Gemma 4 ストリーミング → 句読点チャンク分割 → Kokoro / VITS TTS → `AudioTrack` + 割り込み停止（Barge-in）
-- **永続化セッション履歴**: JSON 保存・ドロワーからの切替/削除・コンテキスト復元
-- **デバッグ支援**: メッセージ単位コピー、Thinking コピー、ツール実行ログ表示、Markdown 履歴出力（`Documents/MonolithLogs/` 保存＋共有シート）
+  - **テキストモード**: Thinking + Function Calling（複数ラウンド自律実行・自動 Compaction）
+  - **音声モード**: 短文口語プロンプト＋割り込み停止（Barge-in）対応
+- **フルデュプレックス音声パイプライン**: `AudioRecord` (16kHz / `VOICE_COMMUNICATION`) → Silero VAD → SenseVoiceSmall → LLM ストリーミング → 句読点チャンク分割 → Kokoro / VITS / Android TTS → `AudioTrack`
+- **スケジュール実行 & バックグラウンド動作**: WorkManager + ForegroundService による定期タスク実行・通知
+- **永続化セッション履歴 & コンテキスト管理**: JSON 保存・ドロワーからの切替/削除・自動要約 Compaction・Markdown 履歴エクスポート
 - **ネイティブツール群**:
-  - 内部ストレージ（`/storage/emulated/0`）: `listFiles`, `createDirectory`, `moveFileOrFolder`, `copyFileOrFolder`, `readTextFile`, `writeTextFile`, `searchFiles`, `deleteFile`
-  - システム連携: `readClipboard`, `copyToClipboard`, `openUrl`, `runTermuxCommand`
+  - **Web**: `webSearch`（DuckDuckGo / Google News RSS / Wikipedia）、`fetchWebPage`
+  - **内部ストレージ（`/storage/emulated/0`）**: `listFiles`, `createDirectory`, `moveFileOrFolder`, `moveMultiple`, `copyFileOrFolder`, `readTextFile`, `writeTextFile`, `searchFiles`, `deleteFile`
+  - **システム連携**: `readClipboard`, `copyToClipboard`, `openUrl`, `runShell`, `runTermuxCommand`
 
 ## ビルド準備
-`sherpa-onnx` の AAR はリポジトリに含めていないため、初回ビルド前に取得してください。
+`sherpa-onnx` の AAR はサイズが大きいためリポジトリに含めていません。初回ビルド前に `app/libs/` へ配置してください。
 
 ```bash
 mkdir -p app/libs
@@ -32,7 +34,7 @@ gradle assembleDebug
 ```
 
 ## モデル配置先（端末内 `filesDir/models/`）
-APK にはモデルを同梱していません。ワイヤレスデバッグ（`adb`）または PC の ADB 経由でアプリ内部領域へ配置します。
+APK にはモデルを同梱していません。`adb` 等でアプリ内部領域へ配置します。
 
 ```text
 /data/data/com.guenmaru.monolithagent/files/models/
@@ -51,3 +53,6 @@ APK にはモデルを同梱していません。ワイヤレスデバッグ（`
         ├── lexicon-us-en.txt
         └── espeak-ng-data/
 ```
+
+## ライセンス
+[MIT License](LICENSE)

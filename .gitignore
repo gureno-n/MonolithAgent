@@ -13,3 +13,6 @@ captures/
 *.jks
 # Large prebuilt AAR (fetch via curl; see README.md)
 app/libs/*.aar
+
+# Kotlin compiler logs & caches
+.kotlin/
