@@ -47,6 +47,13 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+data class QueuedInput(
+    val id: String = java.util.UUID.randomUUID().toString(),
+    val text: String,
+    val mode: InteractionMode = InteractionMode.TEXT,
+    val attachment: PendingAttachment? = null
+)
+
 data class MonolithUiState(
     val inventory: ModelInventory? = null,
     val isInitializing: Boolean = false,
@@ -84,6 +91,7 @@ data class MonolithUiState(
     val compactedCount: Int = 0,
     val isCompacting: Boolean = false,
     val pendingAttachment: PendingAttachment? = null,
+    val queuedInputs: List<QueuedInput> = emptyList(),
     val isGenerating: Boolean = false,
     val voiceState: VoiceState = VoiceState.IDLE,
     val isVoiceModeActive: Boolean = false,
@@ -902,6 +910,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     compactedBlocks = emptyList(),
                     compactedCount = 0,
                     pendingAttachment = null,
+                    queuedInputs = emptyList(),
                     recentToolLog = null
                 )
             }
@@ -930,6 +939,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     compactedBlocks = target.compactedBlocks,
                     compactedCount = target.compactedCount.coerceIn(0, target.messages.size),
                     pendingAttachment = null,
+                    queuedInputs = emptyList(),
                     recentToolLog = null
                 )
             }
@@ -1117,11 +1127,55 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         return markdown to displayPath
     }
 
-    fun sendUserMessage(rawText: String, mode: InteractionMode = InteractionMode.TEXT) {
+    fun removeQueuedInput(id: String) {
+        _uiState.update { state ->
+            state.copy(queuedInputs = state.queuedInputs.filterNot { it.id == id })
+        }
+    }
+
+    fun clearQueuedInputs() {
+        _uiState.update { it.copy(queuedInputs = emptyList()) }
+    }
+
+    fun sendQueuedInputNow(id: String) {
         val stateNow = _uiState.value
-        val attachment = stateNow.pendingAttachment
+        if (stateNow.isGenerating || !stateNow.llmReady) return
+        val target = stateNow.queuedInputs.firstOrNull { it.id == id } ?: return
+        _uiState.update { s -> s.copy(queuedInputs = s.queuedInputs.filterNot { it.id == id }) }
+        sendUserMessage(
+            rawText = target.text,
+            mode = target.mode,
+            explicitAttachment = target.attachment,
+            fromQueue = true
+        )
+    }
+
+    fun sendUserMessage(
+        rawText: String,
+        mode: InteractionMode = InteractionMode.TEXT,
+        explicitAttachment: PendingAttachment? = null,
+        fromQueue: Boolean = false
+    ) {
+        val stateNow = _uiState.value
+        val attachment = if (fromQueue) explicitAttachment else stateNow.pendingAttachment
         val trimmed = rawText.trim()
         if ((trimmed.isEmpty() && attachment == null) || !stateNow.llmReady) return
+
+        // While generating, enqueue input instead of interrupting the ongoing answer.
+        if (!fromQueue && stateNow.isGenerating) {
+            val queued = QueuedInput(
+                text = trimmed,
+                mode = mode,
+                attachment = attachment
+            )
+            _uiState.update { state ->
+                state.copy(
+                    queuedInputs = state.queuedInputs + queued,
+                    pendingAttachment = if (attachment != null) null else state.pendingAttachment
+                )
+            }
+            return
+        }
 
         val displayUserText = when {
             trimmed.isNotEmpty() -> trimmed
@@ -1145,7 +1199,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         activeGenJob?.cancel()
         remoteLlmClient.cancelActiveRequest()
         if (llmManager.isReady) { viewModelScope.launch(Dispatchers.IO) { llmManager.cancelActiveGeneration() } }
-        if (voiceController.isRunning) {
+        if (voiceController.isRunning && !fromQueue) {
             voiceController.interruptOutput()
         }
 
@@ -1328,13 +1382,37 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     msg.copy(text = errText, isStreaming = false, statusText = "")
                 }
             } finally {
+                var nextQueued: QueuedInput? = null
                 if (activeAssistantMsgId == assistantMsg.id) {
                     AgentForegroundService.stop(getApplication())
                     activeAssistantMsgId = null
-                    _uiState.update { it.copy(isGenerating = false) }
+                    _uiState.update { state ->
+                        val head = state.queuedInputs.firstOrNull()
+                        if (head != null) {
+                            nextQueued = head
+                            state.copy(
+                                isGenerating = false,
+                                queuedInputs = state.queuedInputs.drop(1)
+                            )
+                        } else {
+                            state.copy(isGenerating = false)
+                        }
+                    }
                 }
                 persistActiveSession()
-                checkAutoCompaction()
+                val dispatchNext = nextQueued
+                if (dispatchNext != null) {
+                    viewModelScope.launch(Dispatchers.Main.immediate) {
+                        sendUserMessage(
+                            rawText = dispatchNext.text,
+                            mode = dispatchNext.mode,
+                            explicitAttachment = dispatchNext.attachment,
+                            fromQueue = true
+                        )
+                    }
+                } else {
+                    checkAutoCompaction()
+                }
             }
         }
     }

@@ -272,7 +272,7 @@ class VoicePipelineController(
 
         val pcmBuffer = ShortArray(windowSamples)
         val floatBuffer = FloatArray(windowSamples)
-        var consecutiveSpeechFrames = 0
+        val minSpeechSamples = (sampleRate * 4) / 10 // 0.40s minimum utterance
 
         try {
             recorder.startRecording()
@@ -287,28 +287,32 @@ class VoicePipelineController(
                 val frame = if (read == windowSamples) floatBuffer else floatBuffer.copyOf(read)
                 vad.acceptWaveform(frame)
 
-                if (vad.isSpeechDetected()) {
-                    consecutiveSpeechFrames++
-                    if (speakingOrGenerating.get() && consecutiveSpeechFrames >= 6) {
-                        interruptOutput()
-                        onBargeIn()
-                        onStateChanged(VoiceState.LISTENING)
-                    }
-                } else {
-                    consecutiveSpeechFrames = 0
-                }
-
+                // Do NOT auto-interrupt ongoing output on speech detection;
+                // captured utterances are transcribed and queued by ViewModel.
                 while (!vad.empty()) {
                     val segment = vad.front()
                     vad.pop()
-                    if (segment.samples.size >= sampleRate / 4) {
+                    val samples = segment.samples
+                    if (samples.size < minSpeechSamples) continue
+
+                    var sumSq = 0.0
+                    for (s in samples) {
+                        sumSq += s * s
+                    }
+                    val rms = kotlin.math.sqrt(sumSq / samples.size.coerceAtLeast(1))
+                    val minRms = if (speakingOrGenerating.get()) 0.025 else 0.015
+                    if (rms < minRms) continue
+
+                    val wasBusy = speakingOrGenerating.get()
+                    if (!wasBusy) {
                         onStateChanged(VoiceState.TRANSCRIBING)
-                        val transcript = voiceEngine.transcribe(segment.samples)
-                        if (transcript.isNotBlank()) {
-                            onUtteranceTranscribed(transcript)
-                        } else if (running.get()) {
-                            onStateChanged(VoiceState.LISTENING)
-                        }
+                    }
+                    val transcript = voiceEngine.transcribe(samples)
+                    val durationSec = samples.size.toFloat() / sampleRate.toFloat()
+                    if (!isNoiseHallucination(transcript, durationSec)) {
+                        onUtteranceTranscribed(transcript.trim())
+                    } else if (running.get() && !speakingOrGenerating.get()) {
+                        onStateChanged(VoiceState.LISTENING)
                     }
                 }
             }
@@ -414,5 +418,22 @@ class VoicePipelineController(
         return FloatArray(input.size) { i ->
             (input[i] * gain).coerceIn(-0.98f, 0.98f)
         }
+    }
+
+    private fun isNoiseHallucination(transcript: String, durationSec: Float): Boolean {
+        val trimmed = transcript.trim()
+        if (trimmed.isEmpty()) return true
+        val stripped = trimmed.replace(Regex("[\\p{P}\\p{Z}\\s]+"), "").lowercase()
+        if (stripped.isEmpty()) return true
+        if (stripped.length == 1 && stripped[0] in 'a'..'z') return true
+        if (durationSec < 1.3f && stripped in SHORT_NOISE_HALLUCINATIONS) return true
+        return false
+    }
+
+    companion object {
+        private val SHORT_NOISE_HALLUCINATIONS = setOf(
+            "the", "i", "a", "an", "uh", "um", "oh", "ah", "mm", "hmm", "hm",
+            "thankyou", "thanks", "you", "it", "is", "to", "of", "in", "and", "so", "bye"
+        )
     }
 }

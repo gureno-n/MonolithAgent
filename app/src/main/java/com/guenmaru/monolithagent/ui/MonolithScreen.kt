@@ -503,6 +503,16 @@ private fun MonolithScreenContent(
                     }
                 }
 
+                // Queued Inputs Bar
+                if (state.queuedInputs.isNotEmpty()) {
+                    QueuedInputsBar(
+                        queuedInputs = state.queuedInputs,
+                        isGenerating = state.isGenerating,
+                        onRemove = { viewModel.removeQueuedInput(it) },
+                        onSendNow = { viewModel.sendQueuedInputNow(it) }
+                    )
+                }
+
                 // Pending Attachment Preview Bar
                 state.pendingAttachment?.let { attachment ->
                     AttachmentPreviewBar(
@@ -590,6 +600,79 @@ private fun MonolithScreenContent(
             },
             onDismiss = { editingMessage = null }
         )
+    }
+}
+
+@Composable
+private fun QueuedInputsBar(
+    queuedInputs: List<QueuedInput>,
+    isGenerating: Boolean,
+    onRemove: (String) -> Unit,
+    onSendNow: (String) -> Unit
+) {
+    val colors = LocalMonolithColors.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colors.card)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        queuedInputs.forEachIndexed { idx, item ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(colors.surface)
+                    .border(1.dp, colors.border, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "Q${idx + 1}",
+                    color = colors.accentPrimary,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold
+                )
+                if (item.mode == InteractionMode.VOICE) {
+                    Icon(
+                        Icons.Default.Mic,
+                        contentDescription = null,
+                        tint = colors.accentSecondary,
+                        modifier = Modifier.size(13.dp)
+                    )
+                }
+                val label = item.text.ifBlank { item.attachment?.displayName ?: "" }
+                Text(
+                    text = label,
+                    color = colors.textPrimary,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                if (!isGenerating) {
+                    IconButton(onClick = { onSendNow(item.id) }, modifier = Modifier.size(24.dp)) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.Send,
+                            contentDescription = "送信",
+                            tint = colors.accentPrimary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                }
+                IconButton(onClick = { onRemove(item.id) }, modifier = Modifier.size(24.dp)) {
+                    Icon(
+                        Icons.Default.Close,
+                        contentDescription = "取消",
+                        tint = colors.textSecondary,
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -1794,6 +1877,27 @@ private fun ChatInputBar(
         val hasDraftOrAttachment = draftText.isNotBlank() || hasPendingAttachment
         val canSend = llmReady && hasDraftOrAttachment
         if (isGenerating) {
+            if (hasDraftOrAttachment) {
+                Box(
+                    modifier = Modifier
+                        .size(42.dp)
+                        .clip(CircleShape)
+                        .background(if (canSend) colors.accentPrimary else colors.buttonSurface)
+                        .clickable(enabled = canSend) {
+                            val toSend = draftText
+                            onDraftTextChange("")
+                            onSendMessage(toSend)
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.Send,
+                        contentDescription = "キューに追加",
+                        tint = if (canSend) colors.bg else colors.textSecondary,
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
+            }
             Box(
                 modifier = Modifier
                     .size(42.dp)
