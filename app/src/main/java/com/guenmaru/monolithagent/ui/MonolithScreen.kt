@@ -100,6 +100,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -938,13 +939,19 @@ private fun ChatBubble(
                 }
 
                 if (message.thought.isNotBlank()) {
+                    val isActivelyThinking = !isUser && message.isStreaming && message.text.isBlank()
+                    val thinkingDots = rememberAnimatedDots(active = isActivelyThinking)
                     Spacer(Modifier.height(6.dp))
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = if (showThought) "▼ Thinking" else "▶ Thinking (${message.thought.length})",
+                            text = if (showThought) {
+                                "▼ Thinking$thinkingDots"
+                            } else {
+                                "▶ Thinking (${message.thought.length})$thinkingDots"
+                            },
                             color = colors.accentWarn,
                             fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace,
@@ -1631,10 +1638,25 @@ private fun ContextLegendRow(dotColor: Color, label: String, tokens: Int) {
 }
 
 @Composable
+private fun rememberAnimatedDots(active: Boolean): String {
+    var dotCount by remember(active) { mutableIntStateOf(1) }
+    LaunchedEffect(active) {
+        if (!active) return@LaunchedEffect
+        while (true) {
+            delay(450)
+            dotCount = (dotCount % 3) + 1
+        }
+    }
+    return if (active) ".".repeat(dotCount) else ""
+}
+
+@Composable
 private fun StatusLineIndicator(statusText: String) {
     val colors = LocalMonolithColors.current
+    val base = statusText.trimEnd('.', '…')
+    val dots = rememberAnimatedDots(active = true)
     Text(
-        text = "▶ $statusText",
+        text = "▶ $base$dots",
         color = colors.accentWarn,
         fontSize = 11.sp,
         fontFamily = FontFamily.Monospace,

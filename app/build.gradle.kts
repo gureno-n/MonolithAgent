@@ -14,8 +14,8 @@ android {
         applicationId = "com.guenmaru.monolithagent"
         minSdk = 26
         targetSdk = 35
-        versionCode = 31
-        versionName = "0.9.7"
+        versionCode = 32
+        versionName = "0.9.8"
 
         ndk {
             // Galaxy S26 Ultra & modern Android devices (64-bit ARM)
