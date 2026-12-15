@@ -171,7 +171,7 @@ class OpenUrlTool(private val core: MonolithToolCore) : ToolSet {
 }
 
 class ShellTool(private val core: MonolithToolCore) : ToolSet {
-    @Tool(description = "Run a shell command (/system/bin/sh) with working directory /storage/emulated/0 and return stdout, stderr, and exitCode. Use for mv, cp, mkdir -p, find, rm, grep, ls, etc.")
+    @Tool(description = "Run a shell command (/system/bin/sh) with working directory /storage/emulated/0 and return stdout, stderr, and exitCode. Use for mv, cp, mkdir -p, find, rm, grep, ls, wc. Tip: when using find under /storage/emulated/0, append 2>/dev/null to ignore Android/data permission warnings, and pipe long outputs to wc -l or head -n 50.")
     fun runShell(
         @ToolParam(description = "Shell command to execute in /storage/emulated/0, e.g. 'mkdir -p Pictures && mv Download/*.png Pictures/'.") command: String
     ): Map<String, Any> = core.runShell(command)
@@ -855,13 +855,28 @@ class MonolithToolCore(
             val exitCode = proc.exitValue()
             val stdout = outBuf.toString().take(6000)
             val stderr = errBuf.toString().take(3000)
-            onToolLog("runShell(${cmd.take(36)}) -> exit=$exitCode")
-            mapOf(
-                "status" to if (exitCode == 0) "ok" else "error",
-                "exitCode" to exitCode,
-                "stdout" to stdout,
-                "stderr" to stderr
-            )
+            val onlyPermWarnings = exitCode == 1 &&
+                stdout.isNotBlank() &&
+                stderr.isNotBlank() &&
+                stderr.lines().filter { it.isNotBlank() }.all {
+                    it.contains("Permission denied", ignoreCase = true)
+                }
+            onToolLog("runShell(${cmd.take(36)}) -> exit=$exitCode" + if (onlyPermWarnings) " (partial ok)" else "")
+            if (onlyPermWarnings) {
+                mapOf(
+                    "status" to "ok",
+                    "exitCode" to exitCode,
+                    "stdout" to stdout,
+                    "note" to "Restricted Android subdirectories (e.g. Android/data, Android/obb) were skipped due to permissions; stdout contains all accessible matches."
+                )
+            } else {
+                mapOf(
+                    "status" to if (exitCode == 0) "ok" else "error",
+                    "exitCode" to exitCode,
+                    "stdout" to stdout,
+                    "stderr" to stderr
+                )
+            }
         } catch (t: Throwable) {
             onToolLog("runShell -> ERR: ${t.message}")
             mapOf("status" to "error", "message" to (t.message ?: "shell execution failed"))

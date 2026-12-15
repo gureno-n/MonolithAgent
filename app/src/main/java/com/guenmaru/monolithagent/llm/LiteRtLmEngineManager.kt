@@ -10,6 +10,7 @@ import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.LogSeverity
 import com.google.ai.edge.litertlm.Message
+import com.google.ai.edge.litertlm.SamplerConfig
 import com.google.ai.edge.litertlm.ThinkingConfig
 import com.google.ai.edge.litertlm.ToolCall
 import com.google.ai.edge.litertlm.ToolChoice
@@ -157,47 +158,78 @@ class LiteRtLmEngineManager(
         val nowStr = SimpleDateFormat("yyyy-MM-dd (E) HH:mm", Locale.JAPAN).format(Date())
         val basePrompt = activeSystemPrompt.ifBlank { AppSettingsRepository.DEFAULT_SYSTEM_PROMPT }
         val memPathFull = if (activeMemoryFolderPath.startsWith("/")) activeMemoryFolderPath else "/storage/emulated/0/$activeMemoryFolderPath"
-        val runtimeContext = "$basePrompt\n\n現在日時: $nowStr JST（最新情報の検索時はこの年・日付を基準にすること）\n共有メモリフォルダ: $memPathFull（記憶・STATUS.md・進捗の参照や編集はこのフォルダを基準に行うこと）"
+        val qualityDirectives = """
+            【ローカル推論・精度優先ルール】
+            - 最新情報・端末ファイル・数値集計が必要な依頼は推測せず、必ず先にツールで事実を確認すること。
+            - 複雑な依頼は Thinking 内で「手順→根拠確認→結論」を整理してから、簡潔かつ正確な日本語で答えること。
+            - ツールが空結果やエラーを返したら、パス・表記ゆれ・権限・検索語を見直して別手法で再確認すること。
+            - /storage/emulated/0 を find 等で探索する際は 2>/dev/null を付けるか Android/data・Android/obb を除外し、長文出力は wc -l や head で絞ること。
+        """.trimIndent()
+        val runtimeContext = "$basePrompt\n\n$qualityDirectives\n\n現在日時: $nowStr JST（最新情報の検索時はこの年・日付を基準にすること）\n共有メモリフォルダ: $memPathFull（記憶・STATUS.md・進捗の参照や編集はこのフォルダを基準に行うこと）"
         val summaryBlock = if (compactedSummary.isNotBlank()) {
             "\n\n【これまでの会話の圧縮要約】\n${compactedSummary.trim()}"
         } else ""
-        val historyBlock = buildHistoryContext(history)
-        val recentBlock = if (historyBlock.isNotBlank()) {
-            "\n\n【直近の会話履歴】\n$historyBlock"
-        } else ""
-        val fullSystemPrompt = "$runtimeContext$summaryBlock$recentBlock"
+        val fullSystemPrompt = "$runtimeContext$summaryBlock"
+        val initialMessages = buildInitialMessages(history)
 
         return readyEngine.createConversation(
             ConversationConfig(
                 systemInstruction = Contents.of(fullSystemPrompt),
+                initialMessages = initialMessages,
                 tools = enabledToolSets.map { tool(it) },
+                samplerConfig = SamplerConfig(topK = 64, topP = 0.95, temperature = 1.0),
                 automaticToolCalling = false,
-                thinkingConfig = ThinkingConfig(enableThinking = true)
+                prefillPrefaceOnInit = true,
+                thinkingConfig = ThinkingConfig(
+                    enableThinking = true,
+                    thinkingTokenBudget = thinkingBudgetForContext(activeMaxTokens)
+                )
             )
         )
     }
 
-    private fun buildHistoryContext(history: List<ChatMessage>): String {
+    private fun thinkingBudgetForContext(maxTokens: Int): Int = when {
+        maxTokens >= 16384 -> 3072
+        maxTokens >= 8192 -> 2048
+        else -> 1024
+    }
+
+    private fun buildInitialMessages(history: List<ChatMessage>): List<Message> {
         val valid = history.filter { (it.text.isNotBlank() || it.attachmentName != null) && it.role != MessageRole.SYSTEM }
-        if (valid.isEmpty()) return ""
+        if (valid.isEmpty()) return emptyList()
         val maxHistoryChars = when {
-            activeMaxTokens >= 16384 -> 10000
-            activeMaxTokens >= 8192 -> 6000
+            activeMaxTokens >= 16384 -> 12000
+            activeMaxTokens >= 8192 -> 6400
             else -> 3200
         }
         val recent = valid.takeLast(16)
-        val sb = StringBuilder()
+        val selected = mutableListOf<Pair<MessageRole, String>>()
         var total = 0
-        for (msg in recent) {
-            val prefix = if (msg.role == MessageRole.USER) "User: " else "Assistant: "
+        for (msg in recent.asReversed()) {
             val attachNote = if (msg.attachmentName != null) "[添付:${msg.attachmentName}] " else ""
-            val snippet = (attachNote + msg.text).replace("\n", " ").take(500)
-            val line = "$prefix$snippet\n"
-            if (total + line.length > maxHistoryChars) break
-            sb.append(line)
-            total += line.length
+            val content = (attachNote + msg.text).trim().take(1200)
+            if (content.isBlank()) continue
+            if (total + content.length > maxHistoryChars && selected.isNotEmpty()) break
+            selected.add(msg.role to content)
+            total += content.length
         }
-        return sb.toString().trim()
+        selected.reverse()
+        val normalized = mutableListOf<Pair<MessageRole, String>>()
+        for ((role, text) in selected) {
+            if (normalized.isEmpty() && role != MessageRole.USER) continue
+            if (normalized.isNotEmpty() && normalized.last().first == role) {
+                val prev = normalized.removeAt(normalized.lastIndex)
+                normalized.add(role to "${prev.second}\n$text")
+            } else {
+                normalized.add(role to text)
+            }
+        }
+        if (normalized.isNotEmpty() && normalized.last().first == MessageRole.USER) {
+            normalized.removeAt(normalized.lastIndex)
+        }
+        return normalized.map { (role, text) ->
+            if (role == MessageRole.USER) Message.user(text) else Message.model(text)
+        }
     }
 
     suspend fun resetConversation(
@@ -257,6 +289,7 @@ class LiteRtLmEngineManager(
                         "あなたは会話コンテキスト圧縮器です。必ず以下の2セクション形式のみで日本語出力してください（前置き・挨拶不要）。\n[FACTS]\n既存の重要事実と今回の会話を統合し、変わらない前提・決定事項・パス・進行中タスクを3〜5行の箇条書き（250文字以内）で最新化する。\n[BLOCK]\n今回新しく圧縮する会話の要点だけを3〜5行の箇条書き（250文字以内）で要約する。"
                     ),
                     tools = emptyList(),
+                    samplerConfig = SamplerConfig(topK = 40, topP = 0.90, temperature = 0.25),
                     automaticToolCalling = false,
                     thinkingConfig = ThinkingConfig(enableThinking = false)
                 )
@@ -294,6 +327,7 @@ class LiteRtLmEngineManager(
                     "あなたはエージェントのタスク実行中コンテキスト圧縮器です。これまでのやり取りとツール実行結果を、タスク継続に必要な事実・判明した内容・ファイルパス・未完了ステップに絞って日本語の箇条書き（350文字以内）で簡潔に要約してください。前置き不要。"
                 ),
                 tools = emptyList(),
+                samplerConfig = SamplerConfig(topK = 40, topP = 0.90, temperature = 0.25),
                 automaticToolCalling = false,
                 thinkingConfig = ThinkingConfig(enableThinking = false)
             )
@@ -344,7 +378,10 @@ class LiteRtLmEngineManager(
             }
 
             val thinkingConfig = when (mode) {
-                InteractionMode.TEXT -> ThinkingConfig(enableThinking = true)
+                InteractionMode.TEXT -> ThinkingConfig(
+                    enableThinking = true,
+                    thinkingTokenBudget = thinkingBudgetForContext(activeMaxTokens)
+                )
                 InteractionMode.VOICE -> ThinkingConfig(enableThinking = false)
             }
 
@@ -376,7 +413,7 @@ class LiteRtLmEngineManager(
             var toolParseRetries = 0
             var round = 0
 
-            while (round < 8 && !cancelRequested.get()) {
+            while (round < 10 && !cancelRequested.get()) {
                 round++
                 val roundText = StringBuilder()
                 val pendingToolCalls = mutableListOf<ToolCall>()
@@ -412,7 +449,7 @@ class LiteRtLmEngineManager(
                 if (roundResult.isFailure) {
                     val err = roundResult.exceptionOrNull()!!
                     val msgStr = err.message.orEmpty()
-                    if (toolParseRetries < 1 && !cancelRequested.get() &&
+                    if (toolParseRetries < 2 && !cancelRequested.get() &&
                         (msgStr.contains("parse tool calls", ignoreCase = true) ||
                             msgStr.contains("parse FC tool calls", ignoreCase = true))
                     ) {
