@@ -939,19 +939,13 @@ private fun ChatBubble(
                 }
 
                 if (message.thought.isNotBlank()) {
-                    val isActivelyThinking = !isUser && message.isStreaming && message.text.isBlank()
-                    val thinkingDots = rememberAnimatedDots(active = isActivelyThinking)
                     Spacer(Modifier.height(6.dp))
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = if (showThought) {
-                                "▼ Thinking$thinkingDots"
-                            } else {
-                                "▶ Thinking (${message.thought.length})$thinkingDots"
-                            },
+                            text = if (showThought) "▼ Thinking" else "▶ Thinking (${message.thought.length})",
                             color = colors.accentWarn,
                             fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace,
