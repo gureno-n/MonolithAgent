@@ -3,6 +3,7 @@ package com.guenmaru.monolithagent.llm
 import android.content.Context
 import android.util.Base64
 import com.guenmaru.monolithagent.data.AppSettingsRepository
+import com.guenmaru.monolithagent.data.SkillIndexScanner
 import com.guenmaru.monolithagent.data.ToolCatalog
 import com.guenmaru.monolithagent.model.ChatMessage
 import com.guenmaru.monolithagent.model.InteractionMode
@@ -133,6 +134,10 @@ class RemoteLlmClient(
                 append(systemPrompt.ifBlank { AppSettingsRepository.DEFAULT_SYSTEM_PROMPT })
                 append("\n\n現在日時: $nowStr JST（最新情報の検索時はこの年・日付を基準にすること）")
                 append("\n共有メモリフォルダ: $memFull（記憶・STATUS.md・進捗の参照や編集はこのフォルダを基準に行うこと）")
+                if (mode != InteractionMode.VOICE) {
+                    val skillsBlock = SkillIndexScanner.buildPromptSection(memoryFolderPath)
+                    if (skillsBlock.isNotEmpty()) append(skillsBlock)
+                }
                 if (compactedSummary.isNotBlank()) {
                     append("\n\n【これまでの会話の圧縮要約】\n")
                     append(compactedSummary.trim())

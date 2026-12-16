@@ -19,6 +19,7 @@ import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.ai.edge.litertlm.tool
 import com.guenmaru.monolithagent.data.AppSettingsRepository
+import com.guenmaru.monolithagent.data.SkillIndexScanner
 import com.guenmaru.monolithagent.data.ToolCatalog
 import com.guenmaru.monolithagent.model.ChatMessage
 import com.guenmaru.monolithagent.model.InteractionMode
@@ -189,7 +190,8 @@ class LiteRtLmEngineManager(
             【リアルタイム音声会話モード】
             - 思考出力は行わず、自然な日本語の口語で1〜3文以内に即答すること。
         """.trimIndent()
-        val runtimeContext = "$basePrompt\n\n$qualityDirectives\n\n現在日時: $nowStr JST（最新情報の検索時はこの年・日付を基準にすること）\n共有メモリフォルダ: $memPathFull（記憶・STATUS.md・進捗の参照や編集はこのフォルダを基準に行うこと）"
+        val skillsBlock = if (enableThinking) SkillIndexScanner.buildPromptSection(activeMemoryFolderPath) else ""
+        val runtimeContext = "$basePrompt\n\n$qualityDirectives\n\n現在日時: $nowStr JST（最新情報の検索時はこの年・日付を基準にすること）\n共有メモリフォルダ: $memPathFull（記憶・STATUS.md・進捗の参照や編集はこのフォルダを基準に行うこと）$skillsBlock"
         val summaryBlock = if (compactedSummary.isNotBlank()) {
             "\n\n【これまでの会話の圧縮要約】\n${compactedSummary.trim()}"
         } else ""
