@@ -5,9 +5,11 @@ import android.os.Environment
 import java.io.File
 
 /**
- * Resolves and validates external on-device model files stored under:
+ * Resolves and validates external on-device model files.
+ * Primary unified location (survives app reinstall, no ADB needed):
+ *   /storage/emulated/0/Documents/MonolithModels/
+ * Fallback app-internal location:
  *   <app filesDir>/models/
- * Models are intentionally excluded from the APK and pushed via ADB or downloaded on-device.
  */
 data class ModelInventory(
     val rootDir: File,
@@ -50,91 +52,68 @@ enum class TtsBackendKind {
 
 object ModelPaths {
 
+    const val SHARED_MODELS_SUBPATH = "Documents/MonolithModels"
+
+    fun getExternalModelsRoot(): File? = runCatching {
+        File(Environment.getExternalStorageDirectory(), SHARED_MODELS_SUBPATH)
+    }.getOrNull()
+
     fun getModelsRoot(context: Context): File {
         val dir = File(context.filesDir, "models")
         if (!dir.exists()) dir.mkdirs()
         return dir
     }
 
-    fun scan(context: Context): ModelInventory {
-        val root = getModelsRoot(context)
+    private fun getSearchRoots(context: Context): List<File> = buildList {
+        getExternalModelsRoot()?.takeIf { it.exists() && it.isDirectory }?.let { add(it) }
+        add(getModelsRoot(context))
+    }
 
-        // 1. LLM: All *.litertlm files under models/llm/ and models/
-        val llmDir = File(root, "llm")
+    fun scan(context: Context): ModelInventory {
+        val internalRoot = getModelsRoot(context)
+        val roots = getSearchRoots(context)
+        val primaryRoot = roots.firstOrNull() ?: internalRoot
+
+        // 1. LLM: All *.litertlm files under <root>/llm/ and <root>/ (external first, deduped by name)
         val llmFiles = buildList {
-            val seen = linkedSetOf<String>()
-            for (dir in listOf(llmDir, root)) {
-                dir.listFiles()
-                    ?.filter { it.isFile && it.name.endsWith(".litertlm", ignoreCase = true) }
-                    ?.sortedBy { it.name.lowercase() }
-                    ?.forEach { f ->
-                        val key = runCatching { f.canonicalPath }.getOrDefault(f.absolutePath)
-                        if (seen.add(key)) add(f)
-                    }
+            val seenNames = linkedSetOf<String>()
+            val seenPaths = linkedSetOf<String>()
+            for (root in roots) {
+                for (dir in listOf(File(root, "llm"), root)) {
+                    dir.listFiles()
+                        ?.filter { it.isFile && it.name.endsWith(".litertlm", ignoreCase = true) }
+                        ?.sortedBy { it.name.lowercase() }
+                        ?.forEach { f ->
+                            val pathKey = runCatching { f.canonicalPath }.getOrDefault(f.absolutePath)
+                            val nameKey = f.name.lowercase()
+                            if (seenPaths.add(pathKey) && seenNames.add(nameKey)) {
+                                add(f)
+                            }
+                        }
+                }
             }
         }
         val llmFile = llmFiles.firstOrNull()
 
-        // 2. VAD: silero_vad.onnx under models/vad/ or models/
-        val vadDir = File(root, "vad")
-        val vadFile = firstExisting(
-            File(vadDir, "silero_vad.onnx"),
-            File(root, "silero_vad.onnx")
-        )
+        // 2. VAD: silero_vad.onnx under <root>/vad/ or <root>/
+        val vadFile = roots.firstNotNullOfOrNull { root ->
+            firstExisting(
+                File(root, "vad/silero_vad.onnx"),
+                File(root, "silero_vad.onnx")
+            )
+        }
 
-        // 3. STT: SenseVoiceSmall (model.int8.onnx or model.onnx + tokens.txt)
-        val sttDir = File(root, "stt")
-        val sttModel = firstExisting(
-            File(sttDir, "model.int8.onnx"),
-            File(sttDir, "model.onnx")
-        ) ?: findFirstByExtension(sttDir, ".onnx")
-        val sttTokens = firstExisting(File(sttDir, "tokens.txt"))
+        // 3. STT: SenseVoiceSmall (model.int8.onnx or model.onnx + tokens.txt in the same stt/ dir)
+        val (sttModel, sttTokens) = findStt(roots)
 
         // 4. TTS: Prefer Kokoro multi-lang if voices.bin + espeak-ng-data exist, else VITS
-        val kokoroDir = File(root, "tts/kokoro")
-        val vitsDir = File(root, "tts/vits")
-        val genericTtsDir = File(root, "tts")
+        val (ttsKind, ttsModel, ttsTokens, ttsVoices, ttsDataDir, ttsLexicon) = findSherpaTts(roots)
 
-        val kokoroModel = firstExisting(
-            File(kokoroDir, "model.onnx"),
-            File(kokoroDir, "model.int8.onnx"),
-            File(genericTtsDir, "kokoro.onnx")
-        )
-        val kokoroVoices = firstExisting(
-            File(kokoroDir, "voices.bin"),
-            File(genericTtsDir, "voices.bin")
-        )
-        val kokoroTokens = firstExisting(
-            File(kokoroDir, "tokens.txt"),
-            File(genericTtsDir, "tokens.txt")
-        )
-        val kokoroDataDir = firstExistingDir(
-            File(kokoroDir, "espeak-ng-data"),
-            File(genericTtsDir, "espeak-ng-data")
-        )
-        val kokoroLexicon = firstExisting(
-            File(kokoroDir, "lexicon-us-en.txt"),
-            File(kokoroDir, "lexicon.txt")
-        )
-
-        val (ttsKind, ttsModel, ttsTokens, ttsVoices, ttsDataDir, ttsLexicon) =
-            if (kokoroModel != null && kokoroVoices != null && kokoroTokens != null && kokoroDataDir != null) {
-                TtsTuple(TtsBackendKind.KOKORO, kokoroModel, kokoroTokens, kokoroVoices, kokoroDataDir, kokoroLexicon)
-            } else {
-                val vitsModel = findFirstByExtension(vitsDir, ".onnx")
-                    ?: findFirstByExtension(genericTtsDir, ".onnx")
-                val vitsTokens = firstExisting(File(vitsDir, "tokens.txt"), File(genericTtsDir, "tokens.txt"))
-                val vitsLexicon = firstExisting(File(vitsDir, "lexicon.txt"), File(genericTtsDir, "lexicon.txt"))
-                val vitsDataDir = firstExistingDir(File(vitsDir, "espeak-ng-data"), File(genericTtsDir, "espeak-ng-data"))
-                if (vitsModel != null && vitsTokens != null) {
-                    TtsTuple(TtsBackendKind.VITS, vitsModel, vitsTokens, null, vitsDataDir, vitsLexicon)
-                } else {
-                    TtsTuple(TtsBackendKind.NONE, null, null, null, null, null)
-                }
-            }
+        // 5. Irodori-TTS GGUF
+        val irodoriModel = findIrodoriModel(roots)
 
         return ModelInventory(
-            rootDir = root,
+            rootDir = primaryRoot,
             llmModelFile = llmFile,
             llmModelFiles = llmFiles,
             vadModelFile = vadFile,
@@ -146,8 +125,92 @@ object ModelPaths {
             ttsVoicesFile = ttsVoices,
             ttsDataDir = ttsDataDir,
             ttsLexiconFile = ttsLexicon,
-            irodoriModelFile = findIrodoriModel(root)
+            irodoriModelFile = irodoriModel
         )
+    }
+
+    private fun findStt(roots: List<File>): Pair<File?, File?> {
+        for (root in roots) {
+            val sttDir = File(root, "stt")
+            val model = firstExisting(
+                File(sttDir, "model.int8.onnx"),
+                File(sttDir, "model.onnx")
+            ) ?: findFirstByExtension(sttDir, ".onnx")
+            val tokens = firstExisting(File(sttDir, "tokens.txt"))
+            if (model != null && tokens != null) return model to tokens
+        }
+        return null to null
+    }
+
+    private fun findSherpaTts(roots: List<File>): TtsTuple {
+        for (root in roots) {
+            val kokoroDir = File(root, "tts/kokoro")
+            val genericTtsDir = File(root, "tts")
+            val kokoroModel = firstExisting(
+                File(kokoroDir, "model.onnx"),
+                File(kokoroDir, "model.int8.onnx"),
+                File(genericTtsDir, "kokoro.onnx")
+            )
+            val kokoroVoices = firstExisting(
+                File(kokoroDir, "voices.bin"),
+                File(genericTtsDir, "voices.bin")
+            )
+            val kokoroTokens = firstExisting(
+                File(kokoroDir, "tokens.txt"),
+                File(genericTtsDir, "tokens.txt")
+            )
+            val kokoroDataDir = firstExistingDir(
+                File(kokoroDir, "espeak-ng-data"),
+                File(genericTtsDir, "espeak-ng-data")
+            )
+            val kokoroLexicon = firstExisting(
+                File(kokoroDir, "lexicon-us-en.txt"),
+                File(kokoroDir, "lexicon.txt")
+            )
+            if (kokoroModel != null && kokoroVoices != null && kokoroTokens != null && kokoroDataDir != null) {
+                return TtsTuple(TtsBackendKind.KOKORO, kokoroModel, kokoroTokens, kokoroVoices, kokoroDataDir, kokoroLexicon)
+            }
+        }
+        for (root in roots) {
+            val vitsDir = File(root, "tts/vits")
+            val genericTtsDir = File(root, "tts")
+            val vitsModel = findFirstByExtension(vitsDir, ".onnx")
+                ?: findFirstByExtension(genericTtsDir, ".onnx")
+            val vitsTokens = firstExisting(File(vitsDir, "tokens.txt"), File(genericTtsDir, "tokens.txt"))
+            val vitsLexicon = firstExisting(File(vitsDir, "lexicon.txt"), File(genericTtsDir, "lexicon.txt"))
+            val vitsDataDir = firstExistingDir(File(vitsDir, "espeak-ng-data"), File(genericTtsDir, "espeak-ng-data"))
+            if (vitsModel != null && vitsTokens != null) {
+                return TtsTuple(TtsBackendKind.VITS, vitsModel, vitsTokens, null, vitsDataDir, vitsLexicon)
+            }
+        }
+        return TtsTuple(TtsBackendKind.NONE, null, null, null, null, null)
+    }
+
+    private fun findIrodoriModel(roots: List<File>): File? {
+        for (root in roots) {
+            findFirstByExtension(File(root, "tts/irodori"), ".gguf")?.let { return it }
+            findIrodoriGgufInDir(File(root, "tts"))?.let { return it }
+            findIrodoriGgufInDir(root)?.let { return it }
+        }
+        val downloads = runCatching {
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        }.getOrNull()
+        if (downloads != null) {
+            findIrodoriGgufInDir(downloads)?.let { return it }
+        }
+        return null
+    }
+
+    private fun findIrodoriGgufInDir(dir: File): File? {
+        if (!dir.exists() || !dir.isDirectory) return null
+        return dir.listFiles()
+            ?.filter {
+                it.isFile &&
+                    it.name.endsWith(".gguf", ignoreCase = true) &&
+                    it.name.contains("irodori", ignoreCase = true)
+            }
+            ?.sortedByDescending { it.lastModified() }
+            ?.firstOrNull()
     }
 
     private data class TtsTuple(
@@ -164,32 +227,6 @@ object ModelPaths {
 
     private fun firstExistingDir(vararg dirs: File): File? =
         dirs.firstOrNull { it.exists() && it.isDirectory }
-
-    private fun findIrodoriModel(root: File): File? {
-        val irodoriDir = File(root, "tts/irodori")
-        findFirstByExtension(irodoriDir, ".gguf")?.let { return it }
-
-        val candidateDirs = buildList {
-            add(File(root, "tts"))
-            runCatching { Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS) }
-                .getOrNull()?.let { add(it) }
-            runCatching { File(Environment.getExternalStorageDirectory(), "Documents/MonolithModels") }
-                .getOrNull()?.let { add(it) }
-        }
-        for (dir in candidateDirs) {
-            if (!dir.exists() || !dir.isDirectory) continue
-            val match = dir.listFiles()
-                ?.filter {
-                    it.isFile &&
-                        it.name.endsWith(".gguf", ignoreCase = true) &&
-                        it.name.contains("irodori", ignoreCase = true)
-                }
-                ?.sortedByDescending { it.lastModified() }
-                ?.firstOrNull()
-            if (match != null) return match
-        }
-        return null
-    }
 
     private fun findFirstByExtension(dir: File, ext: String): File? {
         if (!dir.exists() || !dir.isDirectory) return null

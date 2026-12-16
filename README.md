@@ -3,7 +3,7 @@
 Android（Kotlin / Jetpack Compose）向けのローカル＆リモート対応 AI エージェントアプリです。  
 **LiteRT-LM（オンデバイス LLM 推論）**、**Remote LLM（Ollama / OpenAI 互換 API）**、**sherpa-onnx（VAD + STT + Kokoro/VITS TTS）**、**irodori-cpu（Irodori-TTS 日本語音声合成）** を統合し、テキスト・音声のデュアル対話と端末内ファイル・Web 検索・シェル操作を実行できます。
 
-## 主な機能（v0.10.8）
+## 主な機能（v0.10.9）
 - **ハイブリッド LLM バックエンド**:
   - **Local（オンデバイス）**: `LiteRT-LM 0.20.1` + 複数 `.litertlm` モデル自動検出・切替（Gemma 4 E4B / Qwen3.5-4B 等、GPU 推論・CPU フォールバック、`4K / 8K / 16K` コンテキスト切替、Vision ON/OFF、Thinking 予算制御・ネイティブ履歴注入対応）
   - **Remote（自宅 PC / サーバー）**: Ollama ネイティブ API / OpenAI 互換エンドポイント対応（モデル自動検出・SSE ストリーミング・Tool Calling・コンテキスト上限指定）
@@ -35,10 +35,10 @@ gradle assembleDebug
 ```
 
 ## モデル配置先
-APK にはモデル本体を同梱していません。`adb` 等で端末内 `filesDir/models/` へ配置します（**Irodori-TTS の GGUF は `/storage/emulated/0/Download/` に置くだけでも自動検出**します）。
+APK にはモデル本体を同梱していません。`/storage/emulated/0/Documents/MonolithModels/` に配置すれば `adb` 不要で全モデルを自動検出します（従来の `/data/data/com.guenmaru.monolithagent/files/models/` もフォールバックとしてそのまま利用可能）。
 
 ```text
-/data/data/com.guenmaru.monolithagent/files/models/
+/storage/emulated/0/Documents/MonolithModels/
 ├── llm/
 │   └── gemma-4-E4B-it.litertlm
 ├── vad/
