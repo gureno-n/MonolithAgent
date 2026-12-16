@@ -1626,7 +1626,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     compactedSummary = combinedCompacted,
                     history = priorHistory,
                     userText = llmPrompt,
-                    mode = mode,
+                    mode = if (voiceController.isRunning) InteractionMode.VOICE else mode,
                     maxContextTokens = stateNow.maxContextTokens,
                     enabledToolIds = stateNow.enabledToolIds,
                     imageFilePath = imagePathForLlm,
@@ -1647,15 +1647,17 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                         systemPrompt = stateNow.systemPrompt,
                         enabledToolIds = stateNow.enabledToolIds,
                         memoryFolderPath = stateNow.memoryFolderPath,
-                        compactedSummary = combinedCompacted
+                        compactedSummary = combinedCompacted,
+                        enableThinking = (mode != InteractionMode.VOICE && !voiceController.isRunning)
                     )
                     llmManager.loadedSessionId = targetSessionId
                 }
                 llmManager.streamReply(
                     userText = llmPrompt,
-                    mode = mode,
+                    mode = if (voiceController.isRunning) InteractionMode.VOICE else mode,
                     imageFilePath = imagePathForLlm,
                     autoCompactEnabled = stateNow.autoCompactEnabled,
+                    historyForModeSwitch = priorHistory,
                     onStatusChanged = { st ->
                         AgentForegroundService.updateStatus(getApplication(), st)
                         updateAssistantMessage(targetSessionId, assistantMsg.id) { msg ->

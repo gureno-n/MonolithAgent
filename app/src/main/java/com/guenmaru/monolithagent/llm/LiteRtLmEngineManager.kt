@@ -56,6 +56,9 @@ class LiteRtLmEngineManager(
     private var activeBackendName: String = "NONE"
     private var activeVisionEnabled: Boolean = false
     private var activeMaxTokens: Int = 8192
+    @Volatile
+    private var activeThinkingEnabled: Boolean = true
+    private var activeHistorySnapshot: List<ChatMessage> = emptyList()
     private var activeSystemPrompt: String = AppSettingsRepository.DEFAULT_SYSTEM_PROMPT
     private var activeEnabledToolIds: Set<String> = ToolCatalog.defaultEnabledIds
     private var activeMemoryFolderPath: String = AppSettingsRepository.DEFAULT_MEMORY_FOLDER_PATH
@@ -162,8 +165,11 @@ class LiteRtLmEngineManager(
     private fun createUnifiedConversation(
         readyEngine: Engine,
         history: List<ChatMessage> = emptyList(),
-        compactedSummary: String = ""
+        compactedSummary: String = "",
+        enableThinking: Boolean = true
     ): Conversation {
+        activeThinkingEnabled = enableThinking
+        activeHistorySnapshot = history
         val enabledToolSets = MonolithToolRegistry.buildEnabledTools(
             appContext = appContext,
             enabledToolIds = activeEnabledToolIds,
@@ -173,12 +179,15 @@ class LiteRtLmEngineManager(
         val nowStr = SimpleDateFormat("yyyy-MM-dd (E) HH:mm", Locale.JAPAN).format(Date())
         val basePrompt = activeSystemPrompt.ifBlank { AppSettingsRepository.DEFAULT_SYSTEM_PROMPT }
         val memPathFull = if (activeMemoryFolderPath.startsWith("/")) activeMemoryFolderPath else "/storage/emulated/0/$activeMemoryFolderPath"
-        val qualityDirectives = """
+        val qualityDirectives = if (enableThinking) """
             【ローカル推論・精度優先ルール】
             - 最新情報・端末ファイル・数値集計が必要な依頼は推測せず、必ず先にツールで事実を確認すること。
             - 複雑な依頼は Thinking 内で「手順→根拠確認→結論」を整理してから、簡潔かつ正確な日本語で答えること。
             - ツールが空結果やエラーを返したら、パス・表記ゆれ・権限・検索語を見直して別手法で再確認すること。
             - /storage/emulated/0 を find 等で探索する際は 2>/dev/null を付けるか Android/data・Android/obb を除外し、長文出力は wc -l や head で絞ること。
+        """.trimIndent() else """
+            【リアルタイム音声会話モード】
+            - 思考出力は行わず、自然な日本語の口語で1〜3文以内に即答すること。
         """.trimIndent()
         val runtimeContext = "$basePrompt\n\n$qualityDirectives\n\n現在日時: $nowStr JST（最新情報の検索時はこの年・日付を基準にすること）\n共有メモリフォルダ: $memPathFull（記憶・STATUS.md・進捗の参照や編集はこのフォルダを基準に行うこと）"
         val summaryBlock = if (compactedSummary.isNotBlank()) {
@@ -195,10 +204,14 @@ class LiteRtLmEngineManager(
                 samplerConfig = SamplerConfig(topK = 64, topP = 0.95, temperature = 1.0),
                 automaticToolCalling = false,
                 prefillPrefaceOnInit = true,
-                thinkingConfig = ThinkingConfig(
-                    enableThinking = true,
-                    thinkingTokenBudget = thinkingBudgetForContext(activeMaxTokens)
-                )
+                thinkingConfig = if (enableThinking) {
+                    ThinkingConfig(
+                        enableThinking = true,
+                        thinkingTokenBudget = thinkingBudgetForContext(activeMaxTokens)
+                    )
+                } else {
+                    ThinkingConfig(enableThinking = false, thinkingTokenBudget = 0)
+                }
             )
         )
     }
@@ -252,7 +265,8 @@ class LiteRtLmEngineManager(
         systemPrompt: String? = null,
         enabledToolIds: Set<String>? = null,
         memoryFolderPath: String? = null,
-        compactedSummary: String = ""
+        compactedSummary: String = "",
+        enableThinking: Boolean = true
     ): Result<Unit> = withContext(dispatcher) {
         runCatching {
             val eng = engine ?: throw IllegalStateException("Engine not initialized")
@@ -269,7 +283,7 @@ class LiteRtLmEngineManager(
                 runCatching { conv.close() }
             }
             activeCompactedSummary = compactedSummary
-            conversation = createUnifiedConversation(eng, history, compactedSummary)
+            conversation = createUnifiedConversation(eng, history, compactedSummary, enableThinking)
         }
     }
 
@@ -378,6 +392,7 @@ class LiteRtLmEngineManager(
         mode: InteractionMode,
         imageFilePath: String? = null,
         autoCompactEnabled: Boolean = true,
+        historyForModeSwitch: List<ChatMessage>? = null,
         onStatusChanged: (String) -> Unit = {},
         onThoughtDelta: (String) -> Unit,
         onTextDelta: (String) -> Unit
@@ -385,6 +400,16 @@ class LiteRtLmEngineManager(
         cancelRequested.set(false)
         runCatching {
             val eng = engine ?: throw IllegalStateException("LLM engine is not initialized")
+            val wantThinking = mode != InteractionMode.VOICE
+            if (conversation == null || activeThinkingEnabled != wantThinking) {
+                runCatching { conversation?.close() }
+                conversation = createUnifiedConversation(
+                    readyEngine = eng,
+                    history = historyForModeSwitch ?: activeHistorySnapshot,
+                    compactedSummary = activeCompactedSummary,
+                    enableThinking = wantThinking
+                )
+            }
             var activeConv = conversation ?: throw IllegalStateException("LLM is not initialized")
 
             val prompt = when (mode) {
@@ -406,7 +431,7 @@ class LiteRtLmEngineManager(
                     enableThinking = true,
                     thinkingTokenBudget = effectiveThinkBudget
                 )
-                InteractionMode.VOICE -> ThinkingConfig(enableThinking = false)
+                InteractionMode.VOICE -> ThinkingConfig(enableThinking = false, thinkingTokenBudget = 0)
             }
 
             val toolChoice: ToolChoice = when {
@@ -448,7 +473,7 @@ class LiteRtLmEngineManager(
                 val roundResult = runCatching {
                     activeConv.sendMessageAsync(
                         nextMessage,
-                        emptyMap(),
+                        if (wantThinking) emptyMap() else mapOf("enable_thinking" to false),
                         null,
                         null,
                         null,
@@ -469,7 +494,7 @@ class LiteRtLmEngineManager(
                                 }
                             }
                             val thoughtChunk = msg.channels["thought"].orEmpty()
-                            if (thoughtChunk.isNotEmpty()) {
+                            if (wantThinking && thoughtChunk.isNotEmpty()) {
                                 onThoughtDelta(thoughtChunk)
                                 thoughtTail.append(thoughtChunk)
                                 if (thoughtTail.length > 260) thoughtTail.delete(0, thoughtTail.length - 200)
