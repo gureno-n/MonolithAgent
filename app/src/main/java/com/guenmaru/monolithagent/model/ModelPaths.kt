@@ -11,6 +11,7 @@ import java.io.File
 data class ModelInventory(
     val rootDir: File,
     val llmModelFile: File?,
+    val llmModelFiles: List<File> = listOfNotNull(llmModelFile),
     val vadModelFile: File?,
     val sttModelFile: File?,
     val sttTokensFile: File?,
@@ -55,10 +56,21 @@ object ModelPaths {
     fun scan(context: Context): ModelInventory {
         val root = getModelsRoot(context)
 
-        // 1. LLM: Any *.litertlm file under models/llm/ or models/
+        // 1. LLM: All *.litertlm files under models/llm/ and models/
         val llmDir = File(root, "llm")
-        val llmFile = findFirstByExtension(llmDir, ".litertlm")
-            ?: findFirstByExtension(root, ".litertlm")
+        val llmFiles = buildList {
+            val seen = linkedSetOf<String>()
+            for (dir in listOf(llmDir, root)) {
+                dir.listFiles()
+                    ?.filter { it.isFile && it.name.endsWith(".litertlm", ignoreCase = true) }
+                    ?.sortedBy { it.name.lowercase() }
+                    ?.forEach { f ->
+                        val key = runCatching { f.canonicalPath }.getOrDefault(f.absolutePath)
+                        if (seen.add(key)) add(f)
+                    }
+            }
+        }
+        val llmFile = llmFiles.firstOrNull()
 
         // 2. VAD: silero_vad.onnx under models/vad/ or models/
         val vadDir = File(root, "vad")
@@ -121,6 +133,7 @@ object ModelPaths {
         return ModelInventory(
             rootDir = root,
             llmModelFile = llmFile,
+            llmModelFiles = llmFiles,
             vadModelFile = vadFile,
             sttModelFile = sttModel,
             sttTokensFile = sttTokens,

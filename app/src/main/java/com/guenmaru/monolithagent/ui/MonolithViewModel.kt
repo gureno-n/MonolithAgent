@@ -207,21 +207,29 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
     private val remoteLlmClient = RemoteLlmClient(application) { log -> appendToolLog(log) }
 
     private fun buildModelOptions(inv: ModelInventory?, discovered: List<String>): List<LlmModelOption> {
-        val localName = inv?.llmModelFile?.nameWithoutExtension?.ifBlank { "Gemma 4" } ?: "Gemma 4"
-        val list = mutableListOf(
-            LlmModelOption(
-                id = AppSettingsRepository.LOCAL_DEFAULT_MODEL_ID,
-                label = localName,
-                provider = LlmProvider.LOCAL,
-                modelName = localName
-            )
-        )
-        val remoteNames = linkedSetOf<String>()
-        if (discovered.isNotEmpty()) {
-            remoteNames.addAll(discovered)
+        val list = mutableListOf<LlmModelOption>()
+        val localFiles = inv?.llmModelFiles.orEmpty()
+        if (localFiles.isNotEmpty()) {
+            for (file in localFiles) {
+                val label = file.nameWithoutExtension.ifBlank { file.name }
+                list += LlmModelOption(
+                    id = "local:${file.name}",
+                    label = label,
+                    provider = LlmProvider.LOCAL,
+                    modelName = file.absolutePath
+                )
+            }
         } else {
-            remoteNames.addAll(AppSettingsRepository.PRESET_REMOTE_MODELS)
+            list += LlmModelOption(
+                id = AppSettingsRepository.LOCAL_DEFAULT_MODEL_ID,
+                label = "Gemma 4",
+                provider = LlmProvider.LOCAL,
+                modelName = "Gemma 4"
+            )
         }
+        val remoteNames = linkedSetOf<String>()
+        remoteNames.addAll(discovered)
+        remoteNames.addAll(AppSettingsRepository.PRESET_REMOTE_MODELS)
         for (name in remoteNames) {
             list += LlmModelOption(
                 id = "remote:$name",
@@ -233,8 +241,18 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         return list
     }
 
+    private fun resolveLocalModelFile(inv: ModelInventory?, option: LlmModelOption): File? {
+        val files = inv?.llmModelFiles.orEmpty()
+        if (files.isEmpty()) return inv?.llmModelFile
+        return files.firstOrNull { it.absolutePath == option.modelName || "local:${it.name}" == option.id }
+            ?: files.firstOrNull()
+    }
+
     fun activeModelOption(state: MonolithUiState = _uiState.value): LlmModelOption {
         return state.availableModels.firstOrNull { it.id == state.selectedModelId }
+            ?: (if (state.selectedModelId == AppSettingsRepository.LOCAL_DEFAULT_MODEL_ID) {
+                state.availableModels.firstOrNull { it.provider == LlmProvider.LOCAL }
+            } else null)
             ?: state.availableModels.firstOrNull()
             ?: LlmModelOption(
                 id = AppSettingsRepository.LOCAL_DEFAULT_MODEL_ID,
@@ -515,6 +533,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             if (llmManager.isReady) {
                 viewModelScope.launch(Dispatchers.IO) {
                     runCatching { llmManager.releaseEngine() }
+                    refreshProfilerMetrics()
                 }
             }
         } else {
@@ -522,9 +541,8 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 settingsRepo.saveMaxContextTokens(8192)
                 _uiState.update { it.copy(maxContextTokens = 8192) }
             }
-            if (!llmManager.isReady) {
-                refreshAndInitializeModels()
-            }
+            // Reload local engine when switching between different .litertlm files or if not yet loaded
+            refreshAndInitializeModels()
         }
     }
 
@@ -873,7 +891,13 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             var visionOk = false
             var banner = ""
 
-            val isRemoteSelected = activeModelOption(_uiState.value).provider == LlmProvider.REMOTE
+            val chosenOpt = activeModelOption(_uiState.value)
+            if (chosenOpt.provider == LlmProvider.LOCAL && _uiState.value.selectedModelId == AppSettingsRepository.LOCAL_DEFAULT_MODEL_ID && chosenOpt.id != AppSettingsRepository.LOCAL_DEFAULT_MODEL_ID) {
+                settingsRepo.saveSelectedModelId(chosenOpt.id)
+                _uiState.update { it.copy(selectedModelId = chosenOpt.id) }
+            }
+            val isRemoteSelected = chosenOpt.provider == LlmProvider.REMOTE
+            val chosenLocalFile = resolveLocalModelFile(inv, chosenOpt)
             if (isRemoteSelected) {
                 if (llmManager.isReady) {
                     runCatching { llmManager.releaseEngine() }
@@ -881,10 +905,10 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 llmOk = stateSnap.remoteBaseUrl.isNotBlank()
                 backend = "REMOTE"
                 visionOk = true
-            } else if (inv.isLlmReady) {
-                _uiState.update { it.copy(statusBanner = "LiteRT-LM (${targetTokens / 1024}K) 初期化中...") }
+            } else if (chosenLocalFile != null && chosenLocalFile.exists()) {
+                _uiState.update { it.copy(statusBanner = "${chosenLocalFile.nameWithoutExtension} (${targetTokens / 1024}K) 初期化中...") }
                 val res = llmManager.initialize(
-                    modelFile = inv.llmModelFile!!,
+                    modelFile = chosenLocalFile,
                     preferGpu = true,
                     enableVision = stateSnap.visionEnabled,
                     maxNumTokens = targetTokens,

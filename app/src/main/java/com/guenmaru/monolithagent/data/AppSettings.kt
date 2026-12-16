@@ -284,6 +284,7 @@ class AppSettingsRepository(context: Context) {
         const val DEFAULT_ARCHIVE_FOLDER_PATH = "Documents/MonolithArchive"
 
         val PRESET_REMOTE_MODELS: List<String> = listOf(
+            "qwen4-enpitsu-64k",
             "Qwen4-35B-A3B-Enpitsu-JA-v2",
             "home-lfm3-1.7B"
         )
