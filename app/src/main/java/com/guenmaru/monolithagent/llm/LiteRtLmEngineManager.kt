@@ -24,7 +24,9 @@ import com.guenmaru.monolithagent.model.ChatMessage
 import com.guenmaru.monolithagent.model.InteractionMode
 import com.guenmaru.monolithagent.model.MessageRole
 import com.guenmaru.monolithagent.tools.MonolithToolRegistry
+import android.os.Process
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.withContext
@@ -63,6 +65,12 @@ class LiteRtLmEngineManager(
     @Volatile
     private var activeSummaryConv: Conversation? = null
     private val isClosed = AtomicBoolean(false)
+
+    @Volatile
+    var resourceLimitActive: Boolean = false
+
+    @Volatile
+    var loadedSessionId: String? = null
 
     val isReady: Boolean get() = engine != null && conversation != null
     val backendLabel: String get() = activeBackendName
@@ -377,10 +385,19 @@ class LiteRtLmEngineManager(
                 InteractionMode.VOICE -> "[VOICE_MODE] $userText"
             }
 
+            var appliedThrottle = resourceLimitActive
+            runCatching {
+                Process.setThreadPriority(
+                    if (appliedThrottle) Process.THREAD_PRIORITY_BACKGROUND else Process.THREAD_PRIORITY_DEFAULT
+                )
+            }
+
+            val baseThinkBudget = thinkingBudgetForContext(activeMaxTokens)
+            val effectiveThinkBudget = if (appliedThrottle) minOf(baseThinkBudget, 512) else baseThinkBudget
             val thinkingConfig = when (mode) {
                 InteractionMode.TEXT -> ThinkingConfig(
                     enableThinking = true,
-                    thinkingTokenBudget = thinkingBudgetForContext(activeMaxTokens)
+                    thinkingTokenBudget = effectiveThinkBudget
                 )
                 InteractionMode.VOICE -> ThinkingConfig(enableThinking = false)
             }
@@ -432,6 +449,15 @@ class LiteRtLmEngineManager(
                     )
                         .catch { throw it }
                         .collect { msg: Message ->
+                            val wantThrottle = resourceLimitActive
+                            if (wantThrottle != appliedThrottle) {
+                                appliedThrottle = wantThrottle
+                                runCatching {
+                                    Process.setThreadPriority(
+                                        if (appliedThrottle) Process.THREAD_PRIORITY_BACKGROUND else Process.THREAD_PRIORITY_DEFAULT
+                                    )
+                                }
+                            }
                             val thoughtChunk = msg.channels["thought"].orEmpty()
                             if (thoughtChunk.isNotEmpty()) {
                                 onThoughtDelta(thoughtChunk)
@@ -443,6 +469,9 @@ class LiteRtLmEngineManager(
                             }
                             if (msg.toolCalls.isNotEmpty()) {
                                 pendingToolCalls.addAll(msg.toolCalls)
+                            }
+                            if (appliedThrottle) {
+                                delay(10L)
                             }
                         }
                 }
