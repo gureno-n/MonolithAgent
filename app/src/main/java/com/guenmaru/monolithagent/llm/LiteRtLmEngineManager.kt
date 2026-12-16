@@ -568,6 +568,7 @@ class LiteRtLmEngineManager(
                     val resultEl: JsonElement = runCatching {
                         activeConv.toolManager.execute(tc.name, argsObj)
                     }.getOrElse { err ->
+                        onToolLog("⚠ ${tc.name} -> ERR: ${err.message ?: err.javaClass.simpleName}")
                         gson.toJsonTree(mapOf("status" to "error", "message" to (err.message ?: "tool failed")))
                     }
                     rawResults += tc.name to resultEl
@@ -713,8 +714,8 @@ class LiteRtLmEngineManager(
                 }
             }
             "webSearch" -> {
-                if (!argsObj.has("max_results") && !argsObj.has("maxResults")) {
-                    argsObj.addProperty("max_results", 5)
+                if (!argsObj.has("maxResults") && !argsObj.has("max_results")) {
+                    argsObj.addProperty("maxResults", 5)
                 }
             }
             "writeTextFile" -> {
@@ -728,8 +729,8 @@ class LiteRtLmEngineManager(
                 }
             }
             "runTermuxCommand" -> {
-                if (!argsObj.has("arguments_csv") && !argsObj.has("argumentsCsv")) {
-                    argsObj.addProperty("arguments_csv", "")
+                if (!argsObj.has("commandPath") && argsObj.has("command")) {
+                    argsObj.addProperty("commandPath", argsObj.get("command").asString)
                 }
             }
         }

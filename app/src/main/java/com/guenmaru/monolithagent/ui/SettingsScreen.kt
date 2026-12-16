@@ -1,7 +1,10 @@
 package com.guenmaru.monolithagent.ui
 
 import android.Manifest
+import android.content.pm.PackageManager
 import android.os.Build
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
 import android.os.Environment
 import java.io.File
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -125,6 +128,15 @@ fun SettingsScreen(
     val promptTokens = remember(promptDraft) { ToolCatalog.estimateTextTokens(promptDraft) }
     val toolsTokens = remember(state.enabledToolIds) { ToolCatalog.estimateToolsTokens(state.enabledToolIds) }
 
+    val context = LocalContext.current
+    var hasTermuxPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, "com.termux.permission.RUN_COMMAND") == PackageManager.PERMISSION_GRANTED
+        )
+    }
+    val termuxPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted -> hasTermuxPermission = granted }
     val notifLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { _ -> }
@@ -724,11 +736,20 @@ fun SettingsScreen(
                         }
                     } else {
                         Text(
-                            text = "STORAGE: OK",
-                            color = colors.accentSecondary,
+                            text = "STORAGE: OK   TERMUX: ${if (hasTermuxPermission) "OK" else "OFF"}",
+                            color = if (hasTermuxPermission) colors.accentSecondary else colors.accentWarn,
                             fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace
                         )
+                    }
+                    if (!hasTermuxPermission) {
+                        OutlinedButton(
+                            onClick = { termuxPermLauncher.launch("com.termux.permission.RUN_COMMAND") },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Text("Termux権限", color = colors.accentPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
                     }
                 }
             }
