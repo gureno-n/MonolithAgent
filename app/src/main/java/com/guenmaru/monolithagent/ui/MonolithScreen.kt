@@ -277,6 +277,7 @@ private fun MonolithScreenContent(
             onSelectIrodoriVoice = { viewModel.setIrodoriVoice(it) },
             onChangeSpeechRate = { viewModel.setTtsSpeechRate(it) },
             onTestSpeakTts = { viewModel.testSpeakTts() },
+            onCaptureIrodoriVoice = { viewModel.captureIrodoriRandomVoice() },
             onSaveSystemPrompt = { viewModel.saveSystemPrompt(it) },
             onSaveMemoryFolderPath = { viewModel.saveMemoryFolderPath(it) },
             onSaveExportFolderPath = { viewModel.saveExportFolderPath(it) },

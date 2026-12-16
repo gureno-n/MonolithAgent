@@ -95,6 +95,8 @@ data class MonolithUiState(
     val ttsEngineMode: TtsEngineMode = TtsEngineMode.ANDROID,
     val ttsSpeakerId: Int = SherpaVoiceEngine.DEFAULT_JP_SPEAKER_ID,
     val irodoriVoice: String = "a",
+    val irodoriVoiceOptions: List<Pair<String, String>> = IrodoriTtsEngine.VOICE_OPTIONS,
+    val isCapturingIrodoriVoice: Boolean = false,
     val ttsSpeechRate: Float = 1.05f,
     val androidTtsReady: Boolean = false,
     val systemPrompt: String = AppSettingsRepository.DEFAULT_SYSTEM_PROMPT,
@@ -304,6 +306,8 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
 
     private var activeGenJob: Job? = null
     private var voiceIdleReleaseJob: Job? = null
+    private var lastRandomIrodoriAudio: Triple<FloatArray, Int, Int>? = null
+    private var nextRandomIrodoriSeed: Int = 1
 
     init {
         androidTts.initialize { ready ->
@@ -313,6 +317,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 state.copy(androidTtsReady = ready, voiceReady = voiceOk)
             }
         }
+        _uiState.update { it.copy(irodoriVoiceOptions = irodoriTts.listVoiceOptions()) }
         loadSavedSessionsAndBoot()
         refreshProfilerMetrics()
     }
@@ -639,9 +644,11 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         }
         if (mode == TtsEngineMode.IRODORI) {
             val freshInv = ModelPaths.scan(getApplication())
+            val freshVoices = irodoriTts.listVoiceOptions()
             _uiState.update {
                 it.copy(
                     inventory = freshInv,
+                    irodoriVoiceOptions = freshVoices,
                     ttsEngineMode = mode,
                     statusBanner = if (freshInv.isIrodoriReady) {
                         "TTS: Irodori (${freshInv.irodoriModelFile?.name})"
@@ -672,7 +679,10 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
     fun setIrodoriVoice(voice: String) {
         settingsRepo.saveIrodoriVoice(voice)
         voiceController.irodoriVoice = voice
-        val label = IrodoriTtsEngine.VOICE_OPTIONS.firstOrNull { it.first == voice }?.second ?: voice
+        if (voice == "none") {
+            nextRandomIrodoriSeed = 1
+        }
+        val label = _uiState.value.irodoriVoiceOptions.firstOrNull { it.first == voice }?.second ?: voice
         _uiState.update { it.copy(irodoriVoice = voice, statusBanner = "Irodori: $label") }
     }
 
@@ -708,17 +718,29 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     }
                     _uiState.update { it.copy(inventory = freshInv, statusBanner = "Irodori 合成中...") }
                     val t0 = android.os.SystemClock.elapsedRealtime()
-                    val result = irodoriTts.synthesize(modelFile, sample, state.irodoriVoice, state.ttsSpeechRate)
+                    val useSeed = if (state.irodoriVoice == "none") {
+                        val s = nextRandomIrodoriSeed
+                        nextRandomIrodoriSeed = if (s >= 99) 1 else s + 1
+                        s
+                    } else {
+                        1
+                    }
+                    val result = irodoriTts.synthesize(modelFile, sample, state.irodoriVoice, state.ttsSpeechRate, seed = useSeed)
                     if (result != null && result.first.isNotEmpty()) {
+                        if (state.irodoriVoice == "none") {
+                            lastRandomIrodoriAudio = Triple(result.first, result.second, useSeed)
+                        }
                         val genSec = (android.os.SystemClock.elapsedRealtime() - t0) / 1000.0
                         val durSec = result.first.size.toDouble() / result.second.toDouble()
-                        val voiceLabel = IrodoriTtsEngine.VOICE_OPTIONS.firstOrNull { it.first == state.irodoriVoice }?.second ?: state.irodoriVoice
+                        val voiceLabel = _uiState.value.irodoriVoiceOptions.firstOrNull { it.first == state.irodoriVoice }?.second ?: state.irodoriVoice
+                        val seedNote = if (state.irodoriVoice == "none") "#$useSeed" else ""
                         _uiState.update {
                             it.copy(
                                 statusBanner = String.format(
                                     java.util.Locale.US,
-                                    "Irodori(%s) %.2fs / %.2fs",
+                                    "Irodori(%s%s) %.2fs / %.2fs",
                                     voiceLabel,
+                                    seedNote,
                                     genSec,
                                     durSec
                                 )
@@ -752,6 +774,59 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                         _uiState.update { it.copy(statusBanner = "Kokoro合成失敗") }
                     }
                 }
+            }
+        }
+    }
+
+    fun captureIrodoriRandomVoice() {
+        if (_uiState.value.isCapturingIrodoriVoice) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val freshInv = ModelPaths.scan(getApplication())
+            val modelFile = freshInv.irodoriModelFile
+            if (modelFile == null || !modelFile.exists()) {
+                _uiState.update { it.copy(inventory = freshInv, statusBanner = "Irodori GGUF未配置") }
+                return@launch
+            }
+            _uiState.update { it.copy(isCapturingIrodoriVoice = true, statusBanner = "声を固定中...") }
+            try {
+                val cached = lastRandomIrodoriAudio
+                val (samples, sr, seedUsed) = if (cached != null && cached.first.isNotEmpty()) {
+                    cached
+                } else {
+                    val sample = "モノリスエージェントの音声テストです。聞こえていますか？"
+                    val res = irodoriTts.synthesize(modelFile, sample, "none", 1.0f, seed = 1)
+                    if (res == null || res.first.isEmpty()) {
+                        val detail = irodoriTts.lastError?.let { ": $it" } ?: ""
+                        _uiState.update { it.copy(isCapturingIrodoriVoice = false, statusBanner = "音声生成失敗$detail") }
+                        return@launch
+                    }
+                    Triple(res.first, res.second, 1)
+                }
+                val created = irodoriTts.createVoiceFromPcm(
+                    modelFile = modelFile,
+                    samples = samples,
+                    sampleRateHz = sr,
+                    voiceName = "voice_seed$seedUsed"
+                )
+                if (created != null) {
+                    val (newKey, newLabel) = created
+                    val updatedList = irodoriTts.listVoiceOptions()
+                    settingsRepo.saveIrodoriVoice(newKey)
+                    voiceController.irodoriVoice = newKey
+                    _uiState.update {
+                        it.copy(
+                            isCapturingIrodoriVoice = false,
+                            irodoriVoiceOptions = updatedList,
+                            irodoriVoice = newKey,
+                            statusBanner = "固定: $newLabel"
+                        )
+                    }
+                } else {
+                    val detail = irodoriTts.lastError?.let { ": $it" } ?: ""
+                    _uiState.update { it.copy(isCapturingIrodoriVoice = false, statusBanner = "固定失敗$detail") }
+                }
+            } catch (e: Exception) {
+                _uiState.update { it.copy(isCapturingIrodoriVoice = false, statusBanner = "固定失敗: ${e.message}") }
             }
         }
     }
@@ -2064,7 +2139,10 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun setShowSettingsScreen(show: Boolean) {
-        if (show) refreshSchedulesAndSessions()
+        if (show) {
+            refreshSchedulesAndSessions()
+            _uiState.update { it.copy(irodoriVoiceOptions = irodoriTts.listVoiceOptions()) }
+        }
         _uiState.update { it.copy(showSettingsScreen = show, showSetupDialog = false) }
     }
 

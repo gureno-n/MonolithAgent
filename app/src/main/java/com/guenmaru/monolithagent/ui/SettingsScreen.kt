@@ -95,6 +95,7 @@ fun SettingsScreen(
     onSelectIrodoriVoice: (String) -> Unit,
     onChangeSpeechRate: (Float) -> Unit,
     onTestSpeakTts: () -> Unit,
+    onCaptureIrodoriVoice: () -> Unit,
     onSaveSystemPrompt: (String) -> Unit,
     onSaveMemoryFolderPath: (String) -> Unit,
     onSaveExportFolderPath: (String) -> Unit,
@@ -497,33 +498,56 @@ fun SettingsScreen(
                         }
                     } else if (state.ttsEngineMode == TtsEngineMode.IRODORI) {
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            for ((voiceKey, label) in IrodoriTtsEngine.VOICE_OPTIONS) {
+                            for ((voiceKey, label) in state.irodoriVoiceOptions) {
                                 ChoiceChipBox(
                                     label = label,
                                     selected = state.irodoriVoice == voiceKey,
                                     accent = colors.accentSecondary,
-                                    modifier = Modifier.weight(1f),
                                     onClick = { onSelectIrodoriVoice(voiceKey) }
                                 )
                             }
                         }
                     }
 
-                    Button(
-                        onClick = onTestSpeakTts,
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = colors.voiceBarBg,
-                            contentColor = colors.accentSecondary
-                        ),
-                        shape = RoundedCornerShape(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("テスト", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Button(
+                            onClick = onTestSpeakTts,
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.voiceBarBg,
+                                contentColor = colors.accentSecondary
+                            ),
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("テスト", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                        if (state.ttsEngineMode == TtsEngineMode.IRODORI && state.irodoriVoice == "none") {
+                            OutlinedButton(
+                                enabled = !state.isCapturingIrodoriVoice,
+                                onClick = onCaptureIrodoriVoice,
+                                shape = RoundedCornerShape(8.dp)
+                            ) {
+                                if (state.isCapturingIrodoriVoice) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(14.dp),
+                                        strokeWidth = 2.dp,
+                                        color = colors.accentSecondary
+                                    )
+                                } else {
+                                    Text("固定", color = colors.accentSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
                     }
                     if (state.statusBanner.isNotBlank()) {
                         Text(
