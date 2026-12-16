@@ -5,12 +5,19 @@ import com.guenmaru.monolithagent.audio.SherpaVoiceEngine
 
 enum class TtsEngineMode(val label: String) {
     ANDROID("Android"),
-    KOKORO("Kokoro")
+    KOKORO("Kokoro"),
+    IRODORI("Irodori")
 }
 
 enum class AppThemeMode(val label: String) {
     TERMINAL_BLACK("Terminal"),
     OBSIDIAN_NAVY("Obsidian")
+}
+
+enum class ResourceLimitMode(val label: String) {
+    OFF("OFF"),
+    AUTO("AUTO"),
+    ECO("ECO")
 }
 
 enum class LlmProvider {
@@ -85,10 +92,13 @@ data class AppSettingsData(
     val maxContextTokens: Int = 8192,
     val ttsEngineMode: TtsEngineMode = TtsEngineMode.ANDROID,
     val ttsSpeakerId: Int = SherpaVoiceEngine.DEFAULT_JP_SPEAKER_ID,
+    val irodoriVoice: String = "a",
     val ttsSpeechRate: Float = 1.05f,
     val systemPrompt: String = AppSettingsRepository.DEFAULT_SYSTEM_PROMPT,
     val enabledToolIds: Set<String> = ToolCatalog.defaultEnabledIds,
     val autoCompactEnabled: Boolean = true,
+    val resourceLimitMode: ResourceLimitMode = ResourceLimitMode.AUTO,
+    val visionEnabled: Boolean = false,
     val memoryFolderPath: String = AppSettingsRepository.DEFAULT_MEMORY_FOLDER_PATH,
     val exportFolderPath: String = AppSettingsRepository.DEFAULT_EXPORT_FOLDER_PATH,
     val archiveFolderPath: String = AppSettingsRepository.DEFAULT_ARCHIVE_FOLDER_PATH
@@ -145,6 +155,10 @@ class AppSettingsRepository(context: Context) {
             .map { it.trim() }
             .filter { it.isNotEmpty() }
 
+        val resLimitName = prefs.getString(KEY_RESOURCE_LIMIT_MODE, ResourceLimitMode.AUTO.name)
+        val resLimit = runCatching { ResourceLimitMode.valueOf(resLimitName ?: ResourceLimitMode.AUTO.name) }
+            .getOrDefault(ResourceLimitMode.AUTO)
+
         return AppSettingsData(
             themeMode = theme,
             selectedModelId = selectedModelId,
@@ -154,10 +168,13 @@ class AppSettingsRepository(context: Context) {
             maxContextTokens = prefs.getInt(KEY_MAX_TOKENS, 8192),
             ttsEngineMode = mode,
             ttsSpeakerId = prefs.getInt(KEY_TTS_SPEAKER_ID, SherpaVoiceEngine.DEFAULT_JP_SPEAKER_ID),
+            irodoriVoice = prefs.getString(KEY_IRODORI_VOICE, "a")?.ifBlank { "a" } ?: "a",
             ttsSpeechRate = prefs.getFloat(KEY_TTS_SPEECH_RATE, 1.05f).coerceIn(0.6f, 1.8f),
             systemPrompt = prompt,
             enabledToolIds = tools,
             autoCompactEnabled = prefs.getBoolean(KEY_AUTO_COMPACT_ENABLED, true),
+            resourceLimitMode = resLimit,
+            visionEnabled = prefs.getBoolean(KEY_VISION_ENABLED, false),
             memoryFolderPath = savedMemoryPath,
             exportFolderPath = savedExportPath,
             archiveFolderPath = savedArchivePath
@@ -166,6 +183,14 @@ class AppSettingsRepository(context: Context) {
 
     fun saveThemeMode(mode: AppThemeMode) {
         prefs.edit().putString(KEY_THEME_MODE, mode.name).apply()
+    }
+
+    fun saveResourceLimitMode(mode: ResourceLimitMode) {
+        prefs.edit().putString(KEY_RESOURCE_LIMIT_MODE, mode.name).apply()
+    }
+
+    fun saveVisionEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_VISION_ENABLED, enabled).apply()
     }
 
     fun saveSelectedModelId(modelId: String) {
@@ -193,6 +218,10 @@ class AppSettingsRepository(context: Context) {
 
     fun saveTtsSpeakerId(sid: Int) {
         prefs.edit().putInt(KEY_TTS_SPEAKER_ID, sid).apply()
+    }
+
+    fun saveIrodoriVoice(voice: String) {
+        prefs.edit().putString(KEY_IRODORI_VOICE, voice).apply()
     }
 
     fun saveTtsSpeechRate(rate: Float) {
@@ -243,10 +272,13 @@ class AppSettingsRepository(context: Context) {
         private const val KEY_MAX_TOKENS = "max_context_tokens"
         private const val KEY_TTS_ENGINE_MODE = "tts_engine_mode"
         private const val KEY_TTS_SPEAKER_ID = "tts_speaker_id"
+        private const val KEY_IRODORI_VOICE = "irodori_voice"
         private const val KEY_TTS_SPEECH_RATE = "tts_speech_rate"
         private const val KEY_SYSTEM_PROMPT = "system_prompt"
         private const val KEY_ENABLED_TOOLS = "enabled_tool_ids"
         private const val KEY_AUTO_COMPACT_ENABLED = "auto_compact_enabled"
+        private const val KEY_RESOURCE_LIMIT_MODE = "resource_limit_mode"
+        private const val KEY_VISION_ENABLED = "vision_enabled"
         private const val KEY_MEMORY_FOLDER_PATH = "memory_folder_path"
         private const val KEY_EXPORT_FOLDER_PATH = "export_folder_path"
         private const val KEY_ARCHIVE_FOLDER_PATH = "archive_folder_path"
@@ -260,6 +292,7 @@ class AppSettingsRepository(context: Context) {
         const val DEFAULT_ARCHIVE_FOLDER_PATH = "Documents/MonolithArchive"
 
         val PRESET_REMOTE_MODELS: List<String> = listOf(
+            "qwen4-enpitsu-64k",
             "Qwen4-35B-A3B-Enpitsu-JA-v2",
             "home-lfm3-1.7B"
         )

@@ -113,6 +113,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        viewModel.setAppInBackground(false)
+    }
+
+    override fun onStop() {
+        viewModel.setAppInBackground(true)
+        super.onStop()
+    }
+
     private fun installCrashHandler() {
         val prev = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->

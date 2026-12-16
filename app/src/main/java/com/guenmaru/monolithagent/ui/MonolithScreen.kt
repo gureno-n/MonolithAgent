@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -80,6 +81,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -128,6 +130,7 @@ import com.guenmaru.monolithagent.R
 import com.guenmaru.monolithagent.audio.VoiceState
 import com.guenmaru.monolithagent.data.LlmModelOption
 import com.guenmaru.monolithagent.data.LlmProvider
+import com.guenmaru.monolithagent.data.ResourceLimitMode
 import com.guenmaru.monolithagent.data.ToolCatalog
 import com.guenmaru.monolithagent.data.TtsEngineMode
 import com.guenmaru.monolithagent.model.ChatMessage
@@ -271,6 +274,7 @@ private fun MonolithScreenContent(
             onToggleAutoCompact = { viewModel.setAutoCompactEnabled(it) },
             onSelectTtsEngineMode = { viewModel.setTtsEngineMode(it) },
             onSelectSpeakerId = { viewModel.setTtsSpeakerId(it) },
+            onSelectIrodoriVoice = { viewModel.setIrodoriVoice(it) },
             onChangeSpeechRate = { viewModel.setTtsSpeechRate(it) },
             onTestSpeakTts = { viewModel.testSpeakTts() },
             onSaveSystemPrompt = { viewModel.saveSystemPrompt(it) },
@@ -304,6 +308,7 @@ private fun MonolithScreenContent(
             SessionDrawerContent(
                 sessions = state.sessions,
                 activeSessionId = state.activeSessionId,
+                generatingSessionId = state.generatingSessionId,
                 onNewSession = {
                     viewModel.createNewSession()
                     scope.launch { drawerState.close() }
@@ -381,20 +386,43 @@ private fun MonolithScreenContent(
                         ok = state.llmReady,
                         onClick = { viewModel.setShowSetupDialog(true) }
                     )
-                    if (state.supportsVision) {
-                        StatusBadge("VISION", true)
+                    val perfLabel = buildString {
+                        if (state.profiler.tokensPerSec > 0f) {
+                            append(String.format(Locale.US, "%.1ft/s", state.profiler.tokensPerSec))
+                        } else if (state.profiler.appRamMb >= 1024) {
+                            append(String.format(Locale.US, "RAM:%.1fG", state.profiler.appRamMb / 1024f))
+                        } else if (state.profiler.appRamMb > 0) {
+                            append("RAM:${state.profiler.appRamMb}M")
+                        } else {
+                            append("PERF")
+                        }
+                        if (state.profiler.isThrottled) append("·ECO")
                     }
+                    StatusBadge(
+                        label = perfLabel,
+                        ok = !state.profiler.isLowMemory && state.profiler.thermalLabel != "HIGH" && state.profiler.thermalLabel != "CRIT",
+                        onClick = { viewModel.setShowProfilerDialog(true) }
+                    )
+                    StatusBadge(
+                        label = if (state.supportsVision) "VISION:ON" else "VISION:OFF",
+                        ok = state.supportsVision,
+                        onClick = {
+                            if (!state.isGenerating && !state.isInitializing) {
+                                viewModel.setVisionEnabled(!state.visionEnabled)
+                            }
+                        }
+                    )
                     StatusBadge("VAD", state.inventory?.isVadReady == true)
                     StatusBadge("STT", state.inventory?.isSttReady == true)
-                    val ttsLabel = if (state.ttsEngineMode == TtsEngineMode.ANDROID) {
-                        "TTS:ANDROID"
-                    } else {
-                        "TTS:KOKORO(#${state.ttsSpeakerId})"
+                    val ttsLabel = when (state.ttsEngineMode) {
+                        TtsEngineMode.ANDROID -> "TTS:ANDROID"
+                        TtsEngineMode.KOKORO -> "TTS:KOKORO(#${state.ttsSpeakerId})"
+                        TtsEngineMode.IRODORI -> "TTS:IRODORI"
                     }
-                    val ttsOk = if (state.ttsEngineMode == TtsEngineMode.ANDROID) {
-                        state.androidTtsReady
-                    } else {
-                        state.inventory?.isTtsReady == true
+                    val ttsOk = when (state.ttsEngineMode) {
+                        TtsEngineMode.ANDROID -> state.androidTtsReady
+                        TtsEngineMode.KOKORO -> state.inventory?.isTtsReady == true
+                        TtsEngineMode.IRODORI -> state.inventory?.isIrodoriReady == true
                     }
                     StatusBadge(
                         label = ttsLabel,
@@ -503,6 +531,48 @@ private fun MonolithScreenContent(
                     }
                 }
 
+                // Background Generation Jump Bar (when generating in another chat)
+                val bgGenId = state.generatingSessionId
+                if (state.isGenerating && bgGenId != null && bgGenId != state.activeSessionId) {
+                    val bgTitle = state.sessions.firstOrNull { it.id == bgGenId }?.title ?: "実行中"
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(colors.chipSelectedBg)
+                            .clickable { viewModel.selectSession(bgGenId) }
+                            .padding(horizontal = 14.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(12.dp),
+                            strokeWidth = 1.8.dp,
+                            color = colors.accentPrimary
+                        )
+                        Text(
+                            text = "RUN: $bgTitle",
+                            color = colors.accentPrimary,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+
+                // Queued Inputs Bar (filtered for active session)
+                val activeQueued = state.queuedInputs.filter { it.sessionId.isBlank() || it.sessionId == state.activeSessionId }
+                if (activeQueued.isNotEmpty()) {
+                    QueuedInputsBar(
+                        queuedInputs = activeQueued,
+                        isGenerating = state.isGenerating,
+                        onRemove = { viewModel.removeQueuedInput(it) },
+                        onSendNow = { viewModel.sendQueuedInputNow(it) }
+                    )
+                }
+
                 // Pending Attachment Preview Bar
                 state.pendingAttachment?.let { attachment ->
                     AttachmentPreviewBar(
@@ -564,6 +634,18 @@ private fun MonolithScreenContent(
         )
     }
 
+    // Profiler & Resource Limit Dialog
+    if (state.showProfilerDialog) {
+        ProfilerDialog(
+            profiler = state.profiler,
+            resourceLimitMode = state.resourceLimitMode,
+            isGenerating = state.isGenerating,
+            onRefresh = { viewModel.refreshProfilerMetrics() },
+            onSelectLimitMode = { viewModel.setResourceLimitMode(it) },
+            onDismiss = { viewModel.setShowProfilerDialog(false) }
+        )
+    }
+
     // Context Ring Detail & Compaction Dialog
     if (showContextDialog) {
         ContextDetailDialog(
@@ -590,6 +672,79 @@ private fun MonolithScreenContent(
             },
             onDismiss = { editingMessage = null }
         )
+    }
+}
+
+@Composable
+private fun QueuedInputsBar(
+    queuedInputs: List<QueuedInput>,
+    isGenerating: Boolean,
+    onRemove: (String) -> Unit,
+    onSendNow: (String) -> Unit
+) {
+    val colors = LocalMonolithColors.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colors.card)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        queuedInputs.forEachIndexed { idx, item ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(colors.surface)
+                    .border(1.dp, colors.border, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "Q${idx + 1}",
+                    color = colors.accentPrimary,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold
+                )
+                if (item.mode == InteractionMode.VOICE) {
+                    Icon(
+                        Icons.Default.Mic,
+                        contentDescription = null,
+                        tint = colors.accentSecondary,
+                        modifier = Modifier.size(13.dp)
+                    )
+                }
+                val label = item.text.ifBlank { item.attachment?.displayName ?: "" }
+                Text(
+                    text = label,
+                    color = colors.textPrimary,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                if (!isGenerating) {
+                    IconButton(onClick = { onSendNow(item.id) }, modifier = Modifier.size(24.dp)) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.Send,
+                            contentDescription = "送信",
+                            tint = colors.accentPrimary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                }
+                IconButton(onClick = { onRemove(item.id) }, modifier = Modifier.size(24.dp)) {
+                    Icon(
+                        Icons.Default.Close,
+                        contentDescription = "取消",
+                        tint = colors.textSecondary,
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -663,6 +818,7 @@ private fun AttachmentPreviewBar(
 private fun SessionDrawerContent(
     sessions: List<ChatSession>,
     activeSessionId: String,
+    generatingSessionId: String?,
     onNewSession: () -> Unit,
     onSelectSession: (String) -> Unit,
     onDeleteSession: (String) -> Unit,
@@ -712,6 +868,7 @@ private fun SessionDrawerContent(
             ) {
                 items(sessions, key = { it.id }) { session ->
                     val isActive = session.id == activeSessionId
+                    val isRunning = session.id == generatingSessionId
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -735,12 +892,26 @@ private fun SessionDrawerContent(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            Text(
-                                text = "${dateFmt.format(Date(session.updatedAtMs))} · ${session.messages.size}",
-                                color = colors.textSecondary.copy(alpha = 0.75f),
-                                fontSize = 10.sp,
-                                fontFamily = FontFamily.Monospace
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "${dateFmt.format(Date(session.updatedAtMs))} · ${session.messages.size}",
+                                    color = colors.textSecondary.copy(alpha = 0.75f),
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                                if (isRunning) {
+                                    Text(
+                                        text = "RUN",
+                                        color = colors.accentPrimary,
+                                        fontSize = 9.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
                         }
                         IconButton(onClick = { onDeleteSession(session.id) }, modifier = Modifier.size(30.dp)) {
                             Icon(
@@ -1794,6 +1965,27 @@ private fun ChatInputBar(
         val hasDraftOrAttachment = draftText.isNotBlank() || hasPendingAttachment
         val canSend = llmReady && hasDraftOrAttachment
         if (isGenerating) {
+            if (hasDraftOrAttachment) {
+                Box(
+                    modifier = Modifier
+                        .size(42.dp)
+                        .clip(CircleShape)
+                        .background(if (canSend) colors.accentPrimary else colors.buttonSurface)
+                        .clickable(enabled = canSend) {
+                            val toSend = draftText
+                            onDraftTextChange("")
+                            onSendMessage(toSend)
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.Send,
+                        contentDescription = "キューに追加",
+                        tint = if (canSend) colors.bg else colors.textSecondary,
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
+            }
             Box(
                 modifier = Modifier
                     .size(42.dp)
@@ -1853,5 +2045,256 @@ private fun ChatInputBar(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun ProfilerDialog(
+    profiler: ProfilerSnapshot,
+    resourceLimitMode: ResourceLimitMode,
+    isGenerating: Boolean,
+    onRefresh: () -> Unit,
+    onSelectLimitMode: (ResourceLimitMode) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val colors = LocalMonolithColors.current
+    LaunchedEffect(Unit) {
+        while (true) {
+            onRefresh()
+            kotlinx.coroutines.delay(1500L)
+        }
+    }
+
+    val usedRamMb = (profiler.totalRamMb - profiler.availRamMb).coerceAtLeast(0)
+    val ramRatio = if (profiler.totalRamMb > 0) (usedRamMb.toFloat() / profiler.totalRamMb.toFloat()).coerceIn(0f, 1f) else 0f
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = colors.surface,
+        titleContentColor = colors.textPrimary,
+        textContentColor = colors.textPrimary,
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("PROFILER", fontSize = 14.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+                if (profiler.isThrottled) {
+                    Text(
+                        text = "ECO",
+                        color = colors.accentPrimary,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(colors.chipSelectedBg)
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+                if (isGenerating) {
+                    CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.8.dp, color = colors.accentPrimary)
+                }
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ProfilerMetricCard(
+                        label = "TTFT",
+                        value = profiler.ttftMs?.let { String.format(Locale.US, "%.2fs", it / 1000f) } ?: "-",
+                        modifier = Modifier.weight(1f)
+                    )
+                    ProfilerMetricCard(
+                        label = "SPEED",
+                        value = if (profiler.tokensPerSec > 0f) String.format(Locale.US, "%.1f t/s", profiler.tokensPerSec) else "-",
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val appRamStr = if (profiler.appRamMb >= 1024) {
+                        String.format(Locale.US, "%.2f GB", profiler.appRamMb / 1024f)
+                    } else {
+                        "${profiler.appRamMb} MB"
+                    }
+                    ProfilerMetricCard(
+                        label = "APP RAM",
+                        value = appRamStr,
+                        modifier = Modifier.weight(1f)
+                    )
+                    ProfilerMetricCard(
+                        label = "THERMAL",
+                        value = profiler.thermalLabel,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("FREE RAM", color = colors.textSecondary, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                        Text(
+                            text = String.format(Locale.US, "%.1f / %.1f GB", profiler.availRamMb / 1024f, profiler.totalRamMb / 1024f),
+                            color = if (profiler.isLowMemory) colors.accentDanger else colors.textPrimary,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    val totalF = profiler.totalRamMb.coerceAtLeast(1).toFloat()
+                    val appClampedMb = profiler.appRamMb.coerceIn(0, usedRamMb)
+                    val otherUsedMb = (usedRamMb - appClampedMb).coerceAtLeast(0)
+                    val appFrac = (appClampedMb / totalF).coerceIn(0f, 1f)
+                    val otherFrac = (otherUsedMb / totalF).coerceIn(0f, (1f - appFrac).coerceAtLeast(0f))
+                    val freeFrac = (1f - appFrac - otherFrac).coerceAtLeast(0f)
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(7.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(colors.border)
+                    ) {
+                        if (appFrac > 0.002f) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxHeight()
+                                    .weight(appFrac)
+                                    .background(if (profiler.isLowMemory) colors.accentDanger else colors.accentPrimary)
+                            )
+                        }
+                        if (otherFrac > 0.002f) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxHeight()
+                                    .weight(otherFrac)
+                                    .background(colors.textSecondary.copy(alpha = 0.45f))
+                            )
+                        }
+                        if (freeFrac > 0.002f) {
+                            Spacer(modifier = Modifier.weight(freeFrac))
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(RoundedCornerShape(2.dp))
+                                    .background(if (profiler.isLowMemory) colors.accentDanger else colors.accentPrimary)
+                            )
+                            Text(
+                                text = String.format(Locale.US, "APP %.1fG", appClampedMb / 1024f),
+                                color = colors.accentPrimary,
+                                fontSize = 9.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(RoundedCornerShape(2.dp))
+                                    .background(colors.textSecondary.copy(alpha = 0.45f))
+                            )
+                            Text(
+                                text = String.format(Locale.US, "OTHER %.1fG", otherUsedMb / 1024f),
+                                color = colors.textSecondary,
+                                fontSize = 9.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+                    }
+                }
+                if (profiler.appRssMb > 0 || profiler.appGpuRamMb > 0) {
+                    val rssStr = if (profiler.appRssMb >= 1024) String.format(Locale.US, "%.2fG", profiler.appRssMb / 1024f) else "${profiler.appRssMb}M"
+                    val gpuStr = if (profiler.appGpuRamMb >= 1024) String.format(Locale.US, "%.2fG", profiler.appGpuRamMb / 1024f) else "${profiler.appGpuRamMb}M"
+                    Text(
+                        text = "RSS: $rssStr · GPU/GFX: $gpuStr",
+                        color = colors.textSecondary,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+                if (profiler.lastOutputTokens > 0) {
+                    Text(
+                        text = "LAST: ${profiler.lastOutputTokens} tok · ${String.format(Locale.US, "%.1fs", profiler.lastDurationMs / 1000f)}",
+                        color = colors.textSecondary,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+                HorizontalDivider(color = colors.border, thickness = 1.dp)
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("RESOURCE LIMIT", color = colors.textSecondary, fontSize = 10.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        ResourceLimitMode.entries.forEach { mode ->
+                            val selected = resourceLimitMode == mode
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (selected) colors.chipSelectedBg else colors.card)
+                                    .border(
+                                        1.dp,
+                                        if (selected) colors.accentPrimary else colors.border,
+                                        RoundedCornerShape(8.dp)
+                                    )
+                                    .clickable { onSelectLimitMode(mode) }
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = mode.label,
+                                    color = if (selected) colors.accentPrimary else colors.textSecondary,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("閉じる", color = colors.accentPrimary)
+            }
+        }
+    )
+}
+
+@Composable
+private fun ProfilerMetricCard(
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier
+) {
+    val colors = LocalMonolithColors.current
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(colors.card)
+            .border(1.dp, colors.border, RoundedCornerShape(8.dp))
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Text(label, color = colors.textSecondary, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
+        Text(value, color = colors.textPrimary, fontSize = 13.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
     }
 }

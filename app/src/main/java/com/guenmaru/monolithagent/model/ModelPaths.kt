@@ -1,6 +1,7 @@
 package com.guenmaru.monolithagent.model
 
 import android.content.Context
+import android.os.Environment
 import java.io.File
 
 /**
@@ -11,6 +12,7 @@ import java.io.File
 data class ModelInventory(
     val rootDir: File,
     val llmModelFile: File?,
+    val llmModelFiles: List<File> = listOfNotNull(llmModelFile),
     val vadModelFile: File?,
     val sttModelFile: File?,
     val sttTokensFile: File?,
@@ -19,7 +21,8 @@ data class ModelInventory(
     val ttsTokensFile: File?,
     val ttsVoicesFile: File?,
     val ttsDataDir: File?,
-    val ttsLexiconFile: File?
+    val ttsLexiconFile: File?,
+    val irodoriModelFile: File? = null
 ) {
     val isLlmReady: Boolean get() = llmModelFile != null && llmModelFile.exists()
     val isVadReady: Boolean get() = vadModelFile != null && vadModelFile.exists()
@@ -35,7 +38,8 @@ data class ModelInventory(
             TtsBackendKind.NONE -> false
         }
 
-    val isVoicePipelineReady: Boolean get() = isLlmReady && isVadReady && isSttReady && isTtsReady
+    val isIrodoriReady: Boolean get() = irodoriModelFile?.exists() == true
+    val isVoicePipelineReady: Boolean get() = isLlmReady && isVadReady && isSttReady && (isTtsReady || isIrodoriReady)
 }
 
 enum class TtsBackendKind {
@@ -55,10 +59,21 @@ object ModelPaths {
     fun scan(context: Context): ModelInventory {
         val root = getModelsRoot(context)
 
-        // 1. LLM: Any *.litertlm file under models/llm/ or models/
+        // 1. LLM: All *.litertlm files under models/llm/ and models/
         val llmDir = File(root, "llm")
-        val llmFile = findFirstByExtension(llmDir, ".litertlm")
-            ?: findFirstByExtension(root, ".litertlm")
+        val llmFiles = buildList {
+            val seen = linkedSetOf<String>()
+            for (dir in listOf(llmDir, root)) {
+                dir.listFiles()
+                    ?.filter { it.isFile && it.name.endsWith(".litertlm", ignoreCase = true) }
+                    ?.sortedBy { it.name.lowercase() }
+                    ?.forEach { f ->
+                        val key = runCatching { f.canonicalPath }.getOrDefault(f.absolutePath)
+                        if (seen.add(key)) add(f)
+                    }
+            }
+        }
+        val llmFile = llmFiles.firstOrNull()
 
         // 2. VAD: silero_vad.onnx under models/vad/ or models/
         val vadDir = File(root, "vad")
@@ -121,6 +136,7 @@ object ModelPaths {
         return ModelInventory(
             rootDir = root,
             llmModelFile = llmFile,
+            llmModelFiles = llmFiles,
             vadModelFile = vadFile,
             sttModelFile = sttModel,
             sttTokensFile = sttTokens,
@@ -129,7 +145,8 @@ object ModelPaths {
             ttsTokensFile = ttsTokens,
             ttsVoicesFile = ttsVoices,
             ttsDataDir = ttsDataDir,
-            ttsLexiconFile = ttsLexicon
+            ttsLexiconFile = ttsLexicon,
+            irodoriModelFile = findIrodoriModel(root)
         )
     }
 
@@ -147,6 +164,32 @@ object ModelPaths {
 
     private fun firstExistingDir(vararg dirs: File): File? =
         dirs.firstOrNull { it.exists() && it.isDirectory }
+
+    private fun findIrodoriModel(root: File): File? {
+        val irodoriDir = File(root, "tts/irodori")
+        findFirstByExtension(irodoriDir, ".gguf")?.let { return it }
+
+        val candidateDirs = buildList {
+            add(File(root, "tts"))
+            runCatching { Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS) }
+                .getOrNull()?.let { add(it) }
+            runCatching { File(Environment.getExternalStorageDirectory(), "Documents/MonolithModels") }
+                .getOrNull()?.let { add(it) }
+        }
+        for (dir in candidateDirs) {
+            if (!dir.exists() || !dir.isDirectory) continue
+            val match = dir.listFiles()
+                ?.filter {
+                    it.isFile &&
+                        it.name.endsWith(".gguf", ignoreCase = true) &&
+                        it.name.contains("irodori", ignoreCase = true)
+                }
+                ?.sortedByDescending { it.lastModified() }
+                ?.firstOrNull()
+            if (match != null) return match
+        }
+        return null
+    }
 
     private fun findFirstByExtension(dir: File, ext: String): File? {
         if (!dir.exists() || !dir.isDirectory) return null

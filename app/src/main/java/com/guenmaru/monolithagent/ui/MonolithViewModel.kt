@@ -1,7 +1,12 @@
 package com.guenmaru.monolithagent.ui
 
+import android.app.ActivityManager
 import android.app.Application
+import android.content.Context
 import android.graphics.Bitmap
+import android.os.Debug
+import android.os.PowerManager
+import android.os.Process
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
@@ -10,6 +15,7 @@ import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.guenmaru.monolithagent.audio.AndroidTtsEngine
+import com.guenmaru.monolithagent.audio.IrodoriTtsEngine
 import com.guenmaru.monolithagent.audio.SentenceChunker
 import com.guenmaru.monolithagent.audio.SherpaVoiceEngine
 import com.guenmaru.monolithagent.audio.VoicePipelineController
@@ -18,6 +24,7 @@ import com.guenmaru.monolithagent.data.AppSettingsRepository
 import com.guenmaru.monolithagent.data.AppThemeMode
 import com.guenmaru.monolithagent.data.LlmModelOption
 import com.guenmaru.monolithagent.data.LlmProvider
+import com.guenmaru.monolithagent.data.ResourceLimitMode
 import com.guenmaru.monolithagent.data.SessionRepository
 import com.guenmaru.monolithagent.data.ToolCatalog
 import com.guenmaru.monolithagent.data.TtsEngineMode
@@ -47,6 +54,29 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+data class QueuedInput(
+    val id: String = java.util.UUID.randomUUID().toString(),
+    val sessionId: String = "",
+    val text: String,
+    val mode: InteractionMode = InteractionMode.TEXT,
+    val attachment: PendingAttachment? = null
+)
+
+data class ProfilerSnapshot(
+    val ttftMs: Long? = null,
+    val tokensPerSec: Float = 0f,
+    val lastOutputTokens: Int = 0,
+    val lastDurationMs: Long = 0L,
+    val appRamMb: Int = 0,
+    val appGpuRamMb: Int = 0,
+    val appRssMb: Int = 0,
+    val availRamMb: Int = 0,
+    val totalRamMb: Int = 0,
+    val isLowMemory: Boolean = false,
+    val thermalLabel: String = "OK",
+    val isThrottled: Boolean = false
+)
+
 data class MonolithUiState(
     val inventory: ModelInventory? = null,
     val isInitializing: Boolean = false,
@@ -64,11 +94,17 @@ data class MonolithUiState(
     val maxContextTokens: Int = 8192,
     val ttsEngineMode: TtsEngineMode = TtsEngineMode.ANDROID,
     val ttsSpeakerId: Int = SherpaVoiceEngine.DEFAULT_JP_SPEAKER_ID,
+    val irodoriVoice: String = "a",
     val ttsSpeechRate: Float = 1.05f,
     val androidTtsReady: Boolean = false,
     val systemPrompt: String = AppSettingsRepository.DEFAULT_SYSTEM_PROMPT,
     val enabledToolIds: Set<String> = ToolCatalog.defaultEnabledIds,
     val autoCompactEnabled: Boolean = true,
+    val resourceLimitMode: ResourceLimitMode = ResourceLimitMode.AUTO,
+    val visionEnabled: Boolean = false,
+    val isAppInBackground: Boolean = false,
+    val profiler: ProfilerSnapshot = ProfilerSnapshot(),
+    val showProfilerDialog: Boolean = false,
     val memoryFolderPath: String = AppSettingsRepository.DEFAULT_MEMORY_FOLDER_PATH,
     val exportFolderPath: String = AppSettingsRepository.DEFAULT_EXPORT_FOLDER_PATH,
     val archiveFolderPath: String = AppSettingsRepository.DEFAULT_ARCHIVE_FOLDER_PATH,
@@ -84,7 +120,9 @@ data class MonolithUiState(
     val compactedCount: Int = 0,
     val isCompacting: Boolean = false,
     val pendingAttachment: PendingAttachment? = null,
+    val queuedInputs: List<QueuedInput> = emptyList(),
     val isGenerating: Boolean = false,
+    val generatingSessionId: String? = null,
     val voiceState: VoiceState = VoiceState.IDLE,
     val isVoiceModeActive: Boolean = false,
     val isDictating: Boolean = false,
@@ -112,10 +150,13 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             maxContextTokens = initialSettings.maxContextTokens,
             ttsEngineMode = initialSettings.ttsEngineMode,
             ttsSpeakerId = initialSettings.ttsSpeakerId,
+            irodoriVoice = initialSettings.irodoriVoice,
             ttsSpeechRate = initialSettings.ttsSpeechRate,
             systemPrompt = initialSettings.systemPrompt,
             enabledToolIds = initialSettings.enabledToolIds,
             autoCompactEnabled = initialSettings.autoCompactEnabled,
+            resourceLimitMode = initialSettings.resourceLimitMode,
+            visionEnabled = initialSettings.visionEnabled,
             memoryFolderPath = initialSettings.memoryFolderPath,
             exportFolderPath = initialSettings.exportFolderPath,
             archiveFolderPath = initialSettings.archiveFolderPath,
@@ -135,51 +176,63 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
     @Volatile
     private var activeAssistantMsgId: String? = null
 
-    private val llmManager = LiteRtLmEngineManager(application) { log ->
+    @Volatile
+    private var activeGenSessionId: String? = null
+
+    private fun appendToolLog(log: String) {
         val msgId = activeAssistantMsgId
+        val genSid = activeGenSessionId
         _uiState.update { state ->
-            val updatedMsgs = if (msgId != null) {
+            val updatedMsgs = if (msgId != null && (genSid == null || state.activeSessionId == genSid)) {
                 state.messages.map { m ->
                     if (m.id == msgId) m.copy(toolLogs = m.toolLogs + log) else m
                 }
             } else {
                 state.messages
             }
-            state.copy(recentToolLog = log, messages = updatedMsgs)
-        }
-    }
-
-
-    private val remoteLlmClient = RemoteLlmClient(application) { log ->
-        val msgId = activeAssistantMsgId
-        _uiState.update { state ->
-            val updatedMsgs = if (msgId != null) {
-                state.messages.map { m ->
-                    if (m.id == msgId) m.copy(toolLogs = m.toolLogs + log) else m
+            val updatedSessions = if (msgId != null && genSid != null) {
+                state.sessions.map { sess ->
+                    if (sess.id == genSid) {
+                        sess.copy(messages = sess.messages.map { m ->
+                            if (m.id == msgId) m.copy(toolLogs = m.toolLogs + log) else m
+                        })
+                    } else sess
                 }
             } else {
-                state.messages
+                state.sessions
             }
-            state.copy(recentToolLog = log, messages = updatedMsgs)
+            state.copy(recentToolLog = log, messages = updatedMsgs, sessions = updatedSessions)
         }
     }
+
+    private val llmManager = LiteRtLmEngineManager(application) { log -> appendToolLog(log) }
+
+    private val remoteLlmClient = RemoteLlmClient(application) { log -> appendToolLog(log) }
 
     private fun buildModelOptions(inv: ModelInventory?, discovered: List<String>): List<LlmModelOption> {
-        val localName = inv?.llmModelFile?.nameWithoutExtension?.ifBlank { "Gemma 4" } ?: "Gemma 4"
-        val list = mutableListOf(
-            LlmModelOption(
-                id = AppSettingsRepository.LOCAL_DEFAULT_MODEL_ID,
-                label = localName,
-                provider = LlmProvider.LOCAL,
-                modelName = localName
-            )
-        )
-        val remoteNames = linkedSetOf<String>()
-        if (discovered.isNotEmpty()) {
-            remoteNames.addAll(discovered)
+        val list = mutableListOf<LlmModelOption>()
+        val localFiles = inv?.llmModelFiles.orEmpty()
+        if (localFiles.isNotEmpty()) {
+            for (file in localFiles) {
+                val label = file.nameWithoutExtension.ifBlank { file.name }
+                list += LlmModelOption(
+                    id = "local:${file.name}",
+                    label = label,
+                    provider = LlmProvider.LOCAL,
+                    modelName = file.absolutePath
+                )
+            }
         } else {
-            remoteNames.addAll(AppSettingsRepository.PRESET_REMOTE_MODELS)
+            list += LlmModelOption(
+                id = AppSettingsRepository.LOCAL_DEFAULT_MODEL_ID,
+                label = "Gemma 4",
+                provider = LlmProvider.LOCAL,
+                modelName = "Gemma 4"
+            )
         }
+        val remoteNames = linkedSetOf<String>()
+        remoteNames.addAll(discovered)
+        remoteNames.addAll(AppSettingsRepository.PRESET_REMOTE_MODELS)
         for (name in remoteNames) {
             list += LlmModelOption(
                 id = "remote:$name",
@@ -191,8 +244,18 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         return list
     }
 
+    private fun resolveLocalModelFile(inv: ModelInventory?, option: LlmModelOption): File? {
+        val files = inv?.llmModelFiles.orEmpty()
+        if (files.isEmpty()) return inv?.llmModelFile
+        return files.firstOrNull { it.absolutePath == option.modelName || "local:${it.name}" == option.id }
+            ?: files.firstOrNull()
+    }
+
     fun activeModelOption(state: MonolithUiState = _uiState.value): LlmModelOption {
         return state.availableModels.firstOrNull { it.id == state.selectedModelId }
+            ?: (if (state.selectedModelId == AppSettingsRepository.LOCAL_DEFAULT_MODEL_ID) {
+                state.availableModels.firstOrNull { it.provider == LlmProvider.LOCAL }
+            } else null)
             ?: state.availableModels.firstOrNull()
             ?: LlmModelOption(
                 id = AppSettingsRepository.LOCAL_DEFAULT_MODEL_ID,
@@ -204,9 +267,12 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
 
     private val voiceEngine = SherpaVoiceEngine()
     private val androidTts = AndroidTtsEngine(application)
+    private val irodoriTts = IrodoriTtsEngine(application)
     private val voiceController = VoicePipelineController(
         voiceEngine = voiceEngine,
         androidTts = androidTts,
+        irodoriTts = irodoriTts,
+        irodoriModelFileProvider = { _uiState.value.inventory?.irodoriModelFile ?: ModelPaths.scan(application).irodoriModelFile },
         scope = viewModelScope,
         onStateChanged = { state ->
             _uiState.update { it.copy(voiceState = state) }
@@ -225,10 +291,12 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
     ).apply {
         ttsEngineMode = initialSettings.ttsEngineMode
         ttsSpeakerId = initialSettings.ttsSpeakerId
+        irodoriVoice = initialSettings.irodoriVoice
         ttsSpeed = initialSettings.ttsSpeechRate
     }
 
     private var activeGenJob: Job? = null
+    private var voiceIdleReleaseJob: Job? = null
 
     init {
         androidTts.initialize { ready ->
@@ -239,6 +307,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             }
         }
         loadSavedSessionsAndBoot()
+        refreshProfilerMetrics()
     }
 
     private fun loadSavedSessionsAndBoot() {
@@ -471,6 +540,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             if (llmManager.isReady) {
                 viewModelScope.launch(Dispatchers.IO) {
                     runCatching { llmManager.releaseEngine() }
+                    refreshProfilerMetrics()
                 }
             }
         } else {
@@ -478,9 +548,8 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 settingsRepo.saveMaxContextTokens(8192)
                 _uiState.update { it.copy(maxContextTokens = 8192) }
             }
-            if (!llmManager.isReady) {
-                refreshAndInitializeModels()
-            }
+            // Reload local engine when switching between different .litertlm files or if not yet loaded
+            refreshAndInitializeModels()
         }
     }
 
@@ -558,7 +627,25 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
     fun setTtsEngineMode(mode: TtsEngineMode) {
         settingsRepo.saveTtsEngineMode(mode)
         voiceController.ttsEngineMode = mode
-        _uiState.update { it.copy(ttsEngineMode = mode, statusBanner = "TTSエンジン: ${mode.label}") }
+        if (mode != TtsEngineMode.IRODORI && irodoriTts.isRunning) {
+            viewModelScope.launch(Dispatchers.IO) { irodoriTts.release() }
+        }
+        if (mode == TtsEngineMode.IRODORI) {
+            val freshInv = ModelPaths.scan(getApplication())
+            _uiState.update {
+                it.copy(
+                    inventory = freshInv,
+                    ttsEngineMode = mode,
+                    statusBanner = if (freshInv.isIrodoriReady) {
+                        "TTS: Irodori (${freshInv.irodoriModelFile?.name})"
+                    } else {
+                        "Irodori GGUF未配置 (Downloadへ配置)"
+                    }
+                )
+            }
+        } else {
+            _uiState.update { it.copy(ttsEngineMode = mode, statusBanner = "TTSエンジン: ${mode.label}") }
+        }
         if (mode == TtsEngineMode.KOKORO && !voiceEngine.isTtsReady) {
             val inv = _uiState.value.inventory
             if (inv != null) {
@@ -575,6 +662,13 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(ttsSpeakerId = speakerId, statusBanner = "Kokoro話者: #$speakerId") }
     }
 
+    fun setIrodoriVoice(voice: String) {
+        settingsRepo.saveIrodoriVoice(voice)
+        voiceController.irodoriVoice = voice
+        val label = IrodoriTtsEngine.VOICE_OPTIONS.firstOrNull { it.first == voice }?.second ?: voice
+        _uiState.update { it.copy(irodoriVoice = voice, statusBanner = "Irodori: $label") }
+    }
+
     fun setTtsSpeechRate(rate: Float) {
         val clamped = rate.coerceIn(0.6f, 1.8f)
         settingsRepo.saveTtsSpeechRate(clamped)
@@ -586,20 +680,57 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         val state = _uiState.value
         val sample = "モノリスエージェントの音声テストです。聞こえていますか？"
         viewModelScope.launch(Dispatchers.IO) {
-            if (state.ttsEngineMode == TtsEngineMode.ANDROID) {
-                val ok = androidTts.speakImmediate(sample, state.ttsSpeechRate)
-                _uiState.update {
-                    it.copy(statusBanner = if (ok) "Android標準TTSでテスト再生中" else "Android標準TTSが利用できません")
+            when (state.ttsEngineMode) {
+                TtsEngineMode.ANDROID -> {
+                    val ok = androidTts.speakImmediate(sample, state.ttsSpeechRate)
+                    _uiState.update {
+                        it.copy(statusBanner = if (ok) "Android標準TTSでテスト再生中" else "Android標準TTSが利用できません")
+                    }
                 }
-            } else {
-                val generated = runCatching {
-                    voiceEngine.synthesize(sample, state.ttsSpeakerId, state.ttsSpeechRate)
-                }.getOrNull()
-                if (generated != null && generated.samples.isNotEmpty()) {
-                    _uiState.update { it.copy(statusBanner = "Kokoro (#${state.ttsSpeakerId}) 合成成功 (${generated.samples.size} samples)") }
-                    playOneShotSamples(generated.samples, voiceEngine.ttsSampleRate)
-                } else {
-                    _uiState.update { it.copy(statusBanner = "Kokoro合成失敗 → Android標準TTSを推奨") }
+                TtsEngineMode.IRODORI -> {
+                    val freshInv = ModelPaths.scan(getApplication())
+                    val modelFile = freshInv.irodoriModelFile
+                    if (modelFile == null || !modelFile.exists()) {
+                        _uiState.update {
+                            it.copy(
+                                inventory = freshInv,
+                                statusBanner = "Irodori GGUF未配置 (Downloadへ配置)"
+                            )
+                        }
+                        return@launch
+                    }
+                    _uiState.update { it.copy(inventory = freshInv, statusBanner = "Irodori 合成中...") }
+                    val t0 = android.os.SystemClock.elapsedRealtime()
+                    val result = irodoriTts.synthesize(modelFile, sample, state.irodoriVoice)
+                    if (result != null && result.first.isNotEmpty()) {
+                        val genSec = (android.os.SystemClock.elapsedRealtime() - t0) / 1000.0
+                        val durSec = result.first.size.toDouble() / result.second.toDouble()
+                        _uiState.update {
+                            it.copy(
+                                statusBanner = String.format(
+                                    java.util.Locale.US,
+                                    "Irodori %.2fs / 音声 %.2fs",
+                                    genSec,
+                                    durSec
+                                )
+                            )
+                        }
+                        playOneShotSamples(result.first, result.second)
+                        scheduleVoiceEngineAutoRelease(20_000L)
+                    } else {
+                        _uiState.update { it.copy(statusBanner = "Irodori 合成失敗") }
+                    }
+                }
+                TtsEngineMode.KOKORO -> {
+                    val generated = runCatching {
+                        voiceEngine.synthesize(sample, state.ttsSpeakerId, state.ttsSpeechRate)
+                    }.getOrNull()
+                    if (generated != null && generated.samples.isNotEmpty()) {
+                        _uiState.update { it.copy(statusBanner = "Kokoro (#${state.ttsSpeakerId}) 合成成功 (${generated.samples.size} samples)") }
+                        playOneShotSamples(generated.samples, voiceEngine.ttsSampleRate)
+                    } else {
+                        _uiState.update { it.copy(statusBanner = "Kokoro合成失敗 → Android標準TTSを推奨") }
+                    }
                 }
             }
         }
@@ -829,7 +960,13 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             var visionOk = false
             var banner = ""
 
-            val isRemoteSelected = activeModelOption(_uiState.value).provider == LlmProvider.REMOTE
+            val chosenOpt = activeModelOption(_uiState.value)
+            if (chosenOpt.provider == LlmProvider.LOCAL && _uiState.value.selectedModelId == AppSettingsRepository.LOCAL_DEFAULT_MODEL_ID && chosenOpt.id != AppSettingsRepository.LOCAL_DEFAULT_MODEL_ID) {
+                settingsRepo.saveSelectedModelId(chosenOpt.id)
+                _uiState.update { it.copy(selectedModelId = chosenOpt.id) }
+            }
+            val isRemoteSelected = chosenOpt.provider == LlmProvider.REMOTE
+            val chosenLocalFile = resolveLocalModelFile(inv, chosenOpt)
             if (isRemoteSelected) {
                 if (llmManager.isReady) {
                     runCatching { llmManager.releaseEngine() }
@@ -837,11 +974,12 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 llmOk = stateSnap.remoteBaseUrl.isNotBlank()
                 backend = "REMOTE"
                 visionOk = true
-            } else if (inv.isLlmReady) {
-                _uiState.update { it.copy(statusBanner = "LiteRT-LM (${targetTokens / 1024}K) 初期化中...") }
+            } else if (chosenLocalFile != null && chosenLocalFile.exists()) {
+                _uiState.update { it.copy(statusBanner = "${chosenLocalFile.nameWithoutExtension} (${targetTokens / 1024}K) 初期化中...") }
                 val res = llmManager.initialize(
-                    modelFile = inv.llmModelFile!!,
+                    modelFile = chosenLocalFile,
                     preferGpu = true,
+                    enableVision = stateSnap.visionEnabled,
                     maxNumTokens = targetTokens,
                     systemPrompt = stateSnap.systemPrompt,
                     enabledToolIds = stateSnap.enabledToolIds,
@@ -853,6 +991,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     llmOk = true
                     backend = chosen
                     visionOk = llmManager.supportsVision
+                    llmManager.loadedSessionId = stateSnap.activeSessionId
                 }.onFailure { err ->
                     banner = "LLM初期化エラー(${targetTokens / 1024}K): ${err.message}"
                 }
@@ -889,10 +1028,13 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
 
     fun createNewSession() {
         viewModelScope.launch {
-            stopGeneration()
+            // Preserve any ongoing generation in the previous session!
+            persistActiveSession()
             val fresh = ChatSession()
             _uiState.update { state ->
-                val updatedList = listOf(fresh) + state.sessions.filter { it.messages.isNotEmpty() }
+                val updatedList = listOf(fresh) + state.sessions.filter {
+                    it.messages.isNotEmpty() || it.id == state.generatingSessionId
+                }
                 state.copy(
                     sessions = updatedList,
                     activeSessionId = fresh.id,
@@ -905,12 +1047,15 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     recentToolLog = null
                 )
             }
-            if (llmManager.isReady && !_uiState.value.isInitializing) {
-                runCatching { llmManager.resetConversation(
-                    history = emptyList(),
-                    systemPrompt = _uiState.value.systemPrompt,
-                    enabledToolIds = _uiState.value.enabledToolIds
-                ) }
+            if (activeGenSessionId == null && llmManager.isReady && !_uiState.value.isInitializing) {
+                runCatching {
+                    llmManager.resetConversation(
+                        history = emptyList(),
+                        systemPrompt = _uiState.value.systemPrompt,
+                        enabledToolIds = _uiState.value.enabledToolIds
+                    )
+                    llmManager.loadedSessionId = fresh.id
+                }
             }
         }
     }
@@ -918,29 +1063,33 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
     fun selectSession(sessionId: String) {
         val current = _uiState.value
         if (current.activeSessionId == sessionId) return
-        val target = current.sessions.firstOrNull { it.id == sessionId } ?: return
         viewModelScope.launch {
-            stopGeneration()
+            // Preserve any ongoing generation in the current session!
+            persistActiveSession()
+            val latestTarget = _uiState.value.sessions.firstOrNull { it.id == sessionId } ?: return@launch
             _uiState.update {
                 it.copy(
-                    activeSessionId = target.id,
-                    activeSessionTitle = target.title,
-                    messages = target.messages,
-                    compactedSummary = target.compactedSummary,
-                    compactedBlocks = target.compactedBlocks,
-                    compactedCount = target.compactedCount.coerceIn(0, target.messages.size),
+                    activeSessionId = latestTarget.id,
+                    activeSessionTitle = latestTarget.title,
+                    messages = latestTarget.messages,
+                    compactedSummary = latestTarget.compactedSummary,
+                    compactedBlocks = latestTarget.compactedBlocks,
+                    compactedCount = latestTarget.compactedCount.coerceIn(0, latestTarget.messages.size),
                     pendingAttachment = null,
                     recentToolLog = null
                 )
             }
-            if (llmManager.isReady) {
-                runCatching { llmManager.resetConversation(
-                    history = target.messages.drop(target.compactedCount.coerceIn(0, target.messages.size)),
-                    systemPrompt = _uiState.value.systemPrompt,
-                    enabledToolIds = _uiState.value.enabledToolIds,
-                    memoryFolderPath = _uiState.value.memoryFolderPath,
-                    compactedSummary = buildCombinedCompactedContext(target.compactedSummary, target.compactedBlocks)
-                ) }
+            if (activeGenSessionId == null && llmManager.isReady && llmManager.loadedSessionId != latestTarget.id) {
+                runCatching {
+                    llmManager.resetConversation(
+                        history = latestTarget.messages.drop(latestTarget.compactedCount.coerceIn(0, latestTarget.messages.size)),
+                        systemPrompt = _uiState.value.systemPrompt,
+                        enabledToolIds = _uiState.value.enabledToolIds,
+                        memoryFolderPath = _uiState.value.memoryFolderPath,
+                        compactedSummary = buildCombinedCompactedContext(latestTarget.compactedSummary, latestTarget.compactedBlocks)
+                    )
+                    llmManager.loadedSessionId = latestTarget.id
+                }
             }
         }
     }
@@ -948,7 +1097,8 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
     fun deleteSession(sessionId: String) {
         viewModelScope.launch {
             val wasActive = _uiState.value.activeSessionId == sessionId
-            if (wasActive) stopGeneration()
+            if (activeGenSessionId == sessionId) stopGeneration()
+            _uiState.update { s -> s.copy(queuedInputs = s.queuedInputs.filterNot { it.sessionId == sessionId }) }
             sessionRepo.delete(sessionId)
             val remaining = _uiState.value.sessions.filterNot { it.id == sessionId }
             if (remaining.isEmpty()) {
@@ -1117,11 +1267,59 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         return markdown to displayPath
     }
 
-    fun sendUserMessage(rawText: String, mode: InteractionMode = InteractionMode.TEXT) {
+    fun removeQueuedInput(id: String) {
+        _uiState.update { state ->
+            state.copy(queuedInputs = state.queuedInputs.filterNot { it.id == id })
+        }
+    }
+
+    fun clearQueuedInputs() {
+        _uiState.update { it.copy(queuedInputs = emptyList()) }
+    }
+
+    fun sendQueuedInputNow(id: String) {
         val stateNow = _uiState.value
-        val attachment = stateNow.pendingAttachment
+        if (stateNow.isGenerating || !stateNow.llmReady) return
+        val target = stateNow.queuedInputs.firstOrNull { it.id == id } ?: return
+        _uiState.update { s -> s.copy(queuedInputs = s.queuedInputs.filterNot { it.id == id }) }
+        sendUserMessage(
+            rawText = target.text,
+            mode = target.mode,
+            explicitAttachment = target.attachment,
+            fromQueue = true,
+            explicitSessionId = target.sessionId.ifBlank { stateNow.activeSessionId }
+        )
+    }
+
+    fun sendUserMessage(
+        rawText: String,
+        mode: InteractionMode = InteractionMode.TEXT,
+        explicitAttachment: PendingAttachment? = null,
+        fromQueue: Boolean = false,
+        explicitSessionId: String? = null
+    ) {
+        val stateNow = _uiState.value
+        val targetSessionId = explicitSessionId?.ifBlank { null } ?: stateNow.activeSessionId
+        val attachment = if (fromQueue) explicitAttachment else stateNow.pendingAttachment
         val trimmed = rawText.trim()
         if ((trimmed.isEmpty() && attachment == null) || !stateNow.llmReady) return
+
+        // While generating, enqueue input instead of interrupting the ongoing answer.
+        if (!fromQueue && stateNow.isGenerating) {
+            val queued = QueuedInput(
+                sessionId = targetSessionId,
+                text = trimmed,
+                mode = mode,
+                attachment = attachment
+            )
+            _uiState.update { state ->
+                state.copy(
+                    queuedInputs = state.queuedInputs + queued,
+                    pendingAttachment = if (attachment != null) null else state.pendingAttachment
+                )
+            }
+            return
+        }
 
         val displayUserText = when {
             trimmed.isNotEmpty() -> trimmed
@@ -1145,7 +1343,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         activeGenJob?.cancel()
         remoteLlmClient.cancelActiveRequest()
         if (llmManager.isReady) { viewModelScope.launch(Dispatchers.IO) { llmManager.cancelActiveGeneration() } }
-        if (voiceController.isRunning) {
+        if (voiceController.isRunning && !fromQueue) {
             voiceController.interruptOutput()
         }
 
@@ -1168,38 +1366,102 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             statusText = if (selectedOptPre.provider == LlmProvider.REMOTE) "Connecting..." else "Processing..."
         )
         activeAssistantMsgId = assistantMsg.id
+        activeGenSessionId = targetSessionId
+
+        val targetSessionSnap = stateNow.sessions.firstOrNull { it.id == targetSessionId }
+        val targetPriorMessages = if (stateNow.activeSessionId == targetSessionId) {
+            stateNow.messages
+        } else {
+            targetSessionSnap?.messages ?: emptyList()
+        }
+        val targetCompactedCount = if (stateNow.activeSessionId == targetSessionId) {
+            stateNow.compactedCount
+        } else {
+            targetSessionSnap?.compactedCount ?: 0
+        }
+        val targetCompactedSummary = if (stateNow.activeSessionId == targetSessionId) {
+            stateNow.compactedSummary
+        } else {
+            targetSessionSnap?.compactedSummary ?: ""
+        }
+        val targetCompactedBlocks = if (stateNow.activeSessionId == targetSessionId) {
+            stateNow.compactedBlocks
+        } else {
+            targetSessionSnap?.compactedBlocks ?: emptyList()
+        }
 
         _uiState.update { state ->
-            val newTitle = if (state.messages.isEmpty()) {
+            val isViewingTarget = state.activeSessionId == targetSessionId
+            val baseMsgs = if (isViewingTarget) state.messages else (state.sessions.firstOrNull { it.id == targetSessionId }?.messages ?: emptyList())
+            val nextMsgs = baseMsgs + userMsg + assistantMsg
+            val curTitle = if (isViewingTarget) state.activeSessionTitle else (state.sessions.firstOrNull { it.id == targetSessionId }?.title ?: "新しいチャット")
+            val newTitle = if (baseMsgs.isEmpty()) {
                 displayUserText.replace("\n", " ").take(28).ifBlank { "新しいチャット" }
             } else {
-                state.activeSessionTitle
+                curTitle
             }
             val bannerMsg = if (imagePathForLlm != null && !state.supportsVision) {
                 "現在のモデルは画像入力非対応のためテキストのみ送信しました"
             } else {
                 ""
             }
+            val nowMs = System.currentTimeMillis()
+            val existingSess = state.sessions.firstOrNull { it.id == targetSessionId }
+            val updatedSess = (existingSess ?: ChatSession(id = targetSessionId, title = newTitle, createdAtMs = nowMs)).copy(
+                title = newTitle,
+                updatedAtMs = nowMs,
+                messages = nextMsgs
+            )
+            val updatedSessions = listOf(updatedSess) + state.sessions.filterNot { it.id == targetSessionId }
             state.copy(
-                activeSessionTitle = newTitle,
-                messages = state.messages + userMsg + assistantMsg,
-                pendingAttachment = null,
+                activeSessionTitle = if (isViewingTarget) newTitle else state.activeSessionTitle,
+                messages = if (isViewingTarget) nextMsgs else state.messages,
+                sessions = updatedSessions,
+                pendingAttachment = if (!fromQueue) null else state.pendingAttachment,
                 isGenerating = true,
+                generatingSessionId = targetSessionId,
                 recentToolLog = null,
                 statusBanner = bannerMsg
             )
         }
-        persistActiveSession()
+        persistSessionById(targetSessionId)
         AgentForegroundService.start(getApplication(), "タスク実行中...")
+        refreshProfilerMetrics()
 
         // Always allocate a voice epoch so toggling voice mode ON/OFF mid-stream works seamlessly
         val voiceEpoch = voiceController.markGenerationStarted()
         val chunker = SentenceChunker()
 
         val selectedOpt = activeModelOption(stateNow)
-        val priorHistory = stateNow.messages.drop(stateNow.compactedCount.coerceIn(0, stateNow.messages.size))
+        val priorHistory = targetPriorMessages.drop(targetCompactedCount.coerceIn(0, targetPriorMessages.size))
+        val combinedCompacted = buildCombinedCompactedContext(targetCompactedSummary, targetCompactedBlocks)
 
         activeGenJob = viewModelScope.launch(Dispatchers.Default) {
+            val genStartMs = System.currentTimeMillis()
+            var firstTokenMs = 0L
+            val allOutputBuf = StringBuilder()
+            var lastProfUpdateMs = 0L
+
+            fun updateLiveProfiler(force: Boolean = false) {
+                val now = System.currentTimeMillis()
+                if (!force && now - lastProfUpdateMs < 400L) return
+                lastProfUpdateMs = now
+                val ttft = if (firstTokenMs > 0L) (firstTokenMs - genStartMs).coerceAtLeast(1L) else null
+                val outTokens = ToolCatalog.estimateTextTokens(allOutputBuf.toString())
+                val elapsedGenMs = if (firstTokenMs > 0L) (now - firstTokenMs).coerceAtLeast(100L) else (now - genStartMs).coerceAtLeast(100L)
+                val tps = if (outTokens > 0) (outTokens * 1000f) / elapsedGenMs.toFloat() else 0f
+                _uiState.update { st ->
+                    st.copy(
+                        profiler = st.profiler.copy(
+                            ttftMs = ttft,
+                            tokensPerSec = tps,
+                            lastOutputTokens = outTokens,
+                            lastDurationMs = (now - genStartMs).coerceAtLeast(1L)
+                        )
+                    )
+                }
+            }
+
             try {
             val streamLock = Any()
             val pendingThoughtBuf = StringBuilder()
@@ -1219,7 +1481,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     pendingTextBuf.setLength(0)
                     lastFlushMs = now
                 }
-                updateAssistantMessage(assistantMsg.id) { msg ->
+                updateAssistantMessage(targetSessionId, assistantMsg.id) { msg ->
                     val nextThought = if (thoughtChunk.isNotEmpty()) msg.thought + thoughtChunk else msg.thought
                     val nextText = if (textChunk.isNotEmpty()) {
                         (msg.text + textChunk).replace(Regex("^\\[VOICE_MODE\\]\\s*"), "")
@@ -1231,14 +1493,23 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     }
                     msg.copy(thought = nextThought, text = nextText, statusText = nextStatus)
                 }
+                updateLiveProfiler(force = force)
             }
 
             val onThought: (String) -> Unit = { delta ->
-                synchronized(streamLock) { pendingThoughtBuf.append(delta) }
+                synchronized(streamLock) {
+                    if (firstTokenMs == 0L && delta.isNotEmpty()) firstTokenMs = System.currentTimeMillis()
+                    allOutputBuf.append(delta)
+                    pendingThoughtBuf.append(delta)
+                }
                 flushStreamBuffers(force = false)
             }
             val onText: (String) -> Unit = { delta ->
-                synchronized(streamLock) { pendingTextBuf.append(delta) }
+                synchronized(streamLock) {
+                    if (firstTokenMs == 0L && delta.isNotEmpty()) firstTokenMs = System.currentTimeMillis()
+                    allOutputBuf.append(delta)
+                    pendingTextBuf.append(delta)
+                }
                 flushStreamBuffers(force = false)
 
                 if (voiceController.isRunning) {
@@ -1255,7 +1526,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     modelName = selectedOpt.modelName,
                     systemPrompt = stateNow.systemPrompt,
                     memoryFolderPath = stateNow.memoryFolderPath,
-                    compactedSummary = buildCombinedCompactedContext(stateNow.compactedSummary, stateNow.compactedBlocks),
+                    compactedSummary = combinedCompacted,
                     history = priorHistory,
                     userText = llmPrompt,
                     mode = mode,
@@ -1265,7 +1536,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     autoCompactEnabled = stateNow.autoCompactEnabled,
                     onStatusChanged = { st ->
                         AgentForegroundService.updateStatus(getApplication(), st)
-                        updateAssistantMessage(assistantMsg.id) { msg ->
+                        updateAssistantMessage(targetSessionId, assistantMsg.id) { msg ->
                             if (msg.text.isBlank()) msg.copy(statusText = st) else msg
                         }
                     },
@@ -1273,6 +1544,16 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     onTextDelta = onText
                 )
             } else {
+                if (llmManager.loadedSessionId != targetSessionId) {
+                    llmManager.resetConversation(
+                        history = priorHistory,
+                        systemPrompt = stateNow.systemPrompt,
+                        enabledToolIds = stateNow.enabledToolIds,
+                        memoryFolderPath = stateNow.memoryFolderPath,
+                        compactedSummary = combinedCompacted
+                    )
+                    llmManager.loadedSessionId = targetSessionId
+                }
                 llmManager.streamReply(
                     userText = llmPrompt,
                     mode = mode,
@@ -1280,7 +1561,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     autoCompactEnabled = stateNow.autoCompactEnabled,
                     onStatusChanged = { st ->
                         AgentForegroundService.updateStatus(getApplication(), st)
-                        updateAssistantMessage(assistantMsg.id) { msg ->
+                        updateAssistantMessage(targetSessionId, assistantMsg.id) { msg ->
                             if (msg.text.isBlank()) msg.copy(statusText = st) else msg
                         }
                     },
@@ -1290,6 +1571,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             }
 
             flushStreamBuffers(force = true)
+            updateLiveProfiler(force = true)
 
             if (voiceController.isRunning) {
                 chunker.flush()?.let { tail ->
@@ -1299,12 +1581,19 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             }
 
             result.onFailure { err ->
-                updateAssistantMessage(assistantMsg.id) { msg ->
-                    val errText = if (msg.text.isBlank()) "エラー: ${err.message}" else msg.text
+                val isCancel = err is kotlinx.coroutines.CancellationException ||
+                    err.message.orEmpty().contains("cancelled", ignoreCase = true) ||
+                    err.message.orEmpty().contains("canceled", ignoreCase = true)
+                updateAssistantMessage(targetSessionId, assistantMsg.id) { msg ->
+                    val errText = when {
+                        isCancel -> msg.text
+                        msg.text.isBlank() -> "エラー: ${err.message}"
+                        else -> msg.text
+                    }
                     msg.copy(text = errText, isStreaming = false, statusText = "")
                 }
             }.onSuccess {
-                updateAssistantMessage(assistantMsg.id) { msg ->
+                updateAssistantMessage(targetSessionId, assistantMsg.id) { msg ->
                     msg.copy(
                         text = msg.text.replace(Regex("^\\[VOICE_MODE\\]\\s*"), "").trim(),
                         isStreaming = false,
@@ -1316,16 +1605,46 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             } catch (ce: kotlinx.coroutines.CancellationException) {
                 throw ce
             } catch (t: Throwable) {
-                updateAssistantMessage(assistantMsg.id) { msg ->
+                updateAssistantMessage(targetSessionId, assistantMsg.id) { msg ->
                     val errText = if (msg.text.isBlank()) "エラー: ${t.message ?: t.javaClass.simpleName}" else msg.text
                     msg.copy(text = errText, isStreaming = false, statusText = "")
                 }
             } finally {
-                AgentForegroundService.stop(getApplication())
-                activeAssistantMsgId = null
-                _uiState.update { it.copy(isGenerating = false) }
-                persistActiveSession()
-                checkAutoCompaction()
+                var nextQueued: QueuedInput? = null
+                if (activeAssistantMsgId == assistantMsg.id) {
+                    AgentForegroundService.stop(getApplication())
+                    activeAssistantMsgId = null
+                    activeGenSessionId = null
+                    _uiState.update { state ->
+                        val head = state.queuedInputs.firstOrNull()
+                        if (head != null) {
+                            nextQueued = head
+                            state.copy(
+                                isGenerating = false,
+                                generatingSessionId = null,
+                                queuedInputs = state.queuedInputs.drop(1)
+                            )
+                        } else {
+                            state.copy(isGenerating = false, generatingSessionId = null)
+                        }
+                    }
+                }
+                persistSessionById(targetSessionId)
+                refreshProfilerMetrics()
+                val dispatchNext = nextQueued
+                if (dispatchNext != null) {
+                    viewModelScope.launch(Dispatchers.Main.immediate) {
+                        sendUserMessage(
+                            rawText = dispatchNext.text,
+                            mode = dispatchNext.mode,
+                            explicitAttachment = dispatchNext.attachment,
+                            fromQueue = true,
+                            explicitSessionId = dispatchNext.sessionId.ifBlank { targetSessionId }
+                        )
+                    }
+                } else if (_uiState.value.activeSessionId == targetSessionId && !_uiState.value.profiler.isLowMemory) {
+                    checkAutoCompaction()
+                }
             }
         }
     }
@@ -1361,6 +1680,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             }
             return
         }
+        voiceIdleReleaseJob?.cancel()
         val startAction = {
             val started = voiceController.startDictation(
                 onStatusChanged = { st ->
@@ -1373,6 +1693,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 },
                 onFinished = {
                     _uiState.update { it.copy(isDictating = false, dictationStatus = "") }
+                    scheduleVoiceEngineAutoRelease(20_000L)
                 }
             )
             _uiState.update { it.copy(isDictating = started, dictationStatus = if (started) it.dictationStatus else "") }
@@ -1404,7 +1725,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         }
         if (_uiState.value.isVoiceModeActive) {
             voiceController.stopDictation(transcribeCaptured = false)
-        voiceController.stop()
+            voiceController.stop()
             _uiState.update {
                 it.copy(
                     isVoiceModeActive = false,
@@ -1412,7 +1733,9 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     statusBanner = ""
                 )
             }
+            scheduleVoiceEngineAutoRelease(20_000L)
         } else {
+            voiceIdleReleaseJob?.cancel()
             val inv = _uiState.value.inventory
             if (inv == null || !inv.isVadReady || !inv.isSttReady) {
                 _uiState.update {
@@ -1553,20 +1876,160 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         private const val MAX_COMPACTED_BLOCKS = 3
     }
 
+    fun setShowProfilerDialog(show: Boolean) {
+        if (show) refreshProfilerMetrics()
+        _uiState.update { it.copy(showProfilerDialog = show) }
+    }
+
+    fun setResourceLimitMode(mode: ResourceLimitMode) {
+        settingsRepo.saveResourceLimitMode(mode)
+        _uiState.update { it.copy(resourceLimitMode = mode) }
+        refreshProfilerMetrics()
+    }
+
+    fun setVisionEnabled(enabled: Boolean) {
+        if (_uiState.value.visionEnabled == enabled) return
+        settingsRepo.saveVisionEnabled(enabled)
+        _uiState.update { it.copy(visionEnabled = enabled) }
+        val isRemote = activeModelOption(_uiState.value).provider == LlmProvider.REMOTE
+        if (!isRemote && !_uiState.value.isGenerating && !_uiState.value.isInitializing) {
+            refreshAndInitializeModels()
+        }
+    }
+
+    private fun scheduleVoiceEngineAutoRelease(delayMs: Long = 20_000L) {
+        voiceIdleReleaseJob?.cancel()
+        voiceIdleReleaseJob = viewModelScope.launch(Dispatchers.IO) {
+            kotlinx.coroutines.delay(delayMs)
+            releaseVoiceEngineIfIdle()
+            refreshProfilerMetrics()
+        }
+    }
+
+    fun setAppInBackground(inBackground: Boolean) {
+        _uiState.update { it.copy(isAppInBackground = inBackground) }
+        if (inBackground) {
+            releaseVoiceEngineIfIdle()
+        }
+        refreshProfilerMetrics()
+    }
+
+    fun refreshProfilerMetrics() {
+        val app = getApplication<Application>()
+        val am = app.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val memInfo = ActivityManager.MemoryInfo()
+        am?.getMemoryInfo(memInfo)
+
+        val totalMb = (memInfo.totalMem / (1024L * 1024L)).toInt().coerceAtLeast(1)
+        val availMb = (memInfo.availMem / (1024L * 1024L)).toInt().coerceAtLeast(0)
+        val (appRamMb, appGpuRamMb, appRssMb) = runCatching {
+            // In-process Debug.getMemoryInfo is NOT throttled like ActivityManager.getProcessMemoryInfo
+            val dbgInfo = Debug.MemoryInfo()
+            Debug.getMemoryInfo(dbgInfo)
+            val totalPssKb = dbgInfo.totalPss.coerceAtLeast(0)
+            val swapKb = dbgInfo.getMemoryStat("summary.total-swap")?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+            val gfxKb = dbgInfo.getMemoryStat("summary.graphics")?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+
+            // Read /proc/self/status for VmRSS & VmSwap (includes mmap'd .litertlm / .onnx model weights)
+            var vmRssKb = 0
+            var vmSwapKb = 0
+            runCatching {
+                File("/proc/self/status").forEachLine { line ->
+                    when {
+                        line.startsWith("VmRSS:") -> {
+                            vmRssKb = line.substringAfter("VmRSS:").trim().substringBefore(" ").toIntOrNull() ?: 0
+                        }
+                        line.startsWith("VmSwap:") -> {
+                            vmSwapKb = line.substringAfter("VmSwap:").trim().substringBefore(" ").toIntOrNull() ?: 0
+                        }
+                    }
+                }
+            }
+
+            // Optional Qualcomm Adreno KGSL GPU memory if readable
+            val kgslKb = runCatching {
+                val f = File("/sys/class/kgsl/kgsl-3d0/proc/${Process.myPid()}/gpumem_mapped")
+                if (f.canRead()) (f.readText().trim().toLongOrNull() ?: 0L).div(1024L).toInt().coerceAtLeast(0) else 0
+            }.getOrDefault(0)
+
+            val gpuBestKb = maxOf(gfxKb, kgslKb)
+            val pssWithSwapKb = totalPssKb + swapKb
+            val rssWithGpuKb = vmRssKb + vmSwapKb + gpuBestKb
+            val totalKb = maxOf(pssWithSwapKb, rssWithGpuKb)
+
+            val finalTotalMb = if (totalKb > 0) {
+                totalKb / 1024
+            } else {
+                ((Debug.getNativeHeapAllocatedSize() + Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) / (1024L * 1024L)).toInt()
+            }
+            Triple(finalTotalMb, gpuBestKb / 1024, (vmRssKb + vmSwapKb) / 1024)
+        }.getOrDefault(Triple(0, 0, 0))
+
+        val thermal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val pm = app.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            when (pm?.currentThermalStatus) {
+                PowerManager.THERMAL_STATUS_NONE -> "OK"
+                PowerManager.THERMAL_STATUS_LIGHT -> "LIGHT"
+                PowerManager.THERMAL_STATUS_MODERATE -> "MOD"
+                PowerManager.THERMAL_STATUS_SEVERE -> "HIGH"
+                PowerManager.THERMAL_STATUS_CRITICAL,
+                PowerManager.THERMAL_STATUS_EMERGENCY,
+                PowerManager.THERMAL_STATUS_SHUTDOWN -> "CRIT"
+                else -> "OK"
+            }
+        } else {
+            "OK"
+        }
+
+        val stateNow = _uiState.value
+        val tightRam = memInfo.lowMemory || (availMb * 100 / totalMb < 15)
+        val throttled = when (stateNow.resourceLimitMode) {
+            ResourceLimitMode.OFF -> false
+            ResourceLimitMode.ECO -> true
+            ResourceLimitMode.AUTO -> stateNow.isAppInBackground || tightRam || thermal == "HIGH" || thermal == "CRIT"
+        }
+        llmManager.resourceLimitActive = throttled
+
+        _uiState.update { st ->
+            st.copy(
+                profiler = st.profiler.copy(
+                    appRamMb = appRamMb,
+                    appGpuRamMb = appGpuRamMb,
+                    appRssMb = appRssMb,
+                    availRamMb = availMb,
+                    totalRamMb = totalMb,
+                    isLowMemory = memInfo.lowMemory,
+                    thermalLabel = thermal,
+                    isThrottled = throttled
+                )
+            )
+        }
+    }
+
     fun stopGeneration() {
+        val prevGenSid = activeGenSessionId
         AgentForegroundService.stop(getApplication())
         if (llmManager.isReady) { viewModelScope.launch(Dispatchers.IO) { llmManager.cancelActiveGeneration() } }
         remoteLlmClient.cancelActiveRequest()
         voiceController.interruptOutput()
         activeGenJob?.cancel()
         activeAssistantMsgId = null
+        activeGenSessionId = null
         _uiState.update { state ->
             state.copy(
                 isGenerating = false,
-                messages = state.messages.map { if (it.isStreaming) it.copy(isStreaming = false, statusText = "") else it }
+                generatingSessionId = null,
+                messages = state.messages.map { if (it.isStreaming) it.copy(isStreaming = false, statusText = "") else it },
+                sessions = if (prevGenSid != null) {
+                    state.sessions.map { sess ->
+                        if (sess.id == prevGenSid) {
+                            sess.copy(messages = sess.messages.map { if (it.isStreaming) it.copy(isStreaming = false, statusText = "") else it })
+                        } else sess
+                    }
+                } else state.sessions
             )
         }
-        persistActiveSession()
+        if (prevGenSid != null) persistSessionById(prevGenSid) else persistActiveSession()
     }
 
     fun setShowSetupDialog(show: Boolean) {
@@ -1578,43 +2041,67 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(showSettingsScreen = show, showSetupDialog = false) }
     }
 
-    private fun updateAssistantMessage(id: String, transform: (ChatMessage) -> ChatMessage) {
+    private fun updateAssistantMessage(sessionId: String, id: String, transform: (ChatMessage) -> ChatMessage) {
         _uiState.update { state ->
-            state.copy(
-                messages = state.messages.map { if (it.id == id) transform(it) else it }
-            )
+            val updatedActive = if (state.activeSessionId == sessionId) {
+                state.messages.map { if (it.id == id) transform(it) else it }
+            } else {
+                state.messages
+            }
+            val updatedSessions = state.sessions.map { sess ->
+                if (sess.id == sessionId) {
+                    sess.copy(messages = sess.messages.map { if (it.id == id) transform(it) else it })
+                } else sess
+            }
+            state.copy(messages = updatedActive, sessions = updatedSessions)
         }
     }
 
     private fun persistActiveSession() {
+        val sid = _uiState.value.activeSessionId
+        if (sid.isNotBlank()) persistSessionById(sid)
+    }
+
+    private fun persistSessionById(sessionId: String) {
         val state = _uiState.value
-        if (state.activeSessionId.isBlank() || state.messages.isEmpty()) return
-        val existing = state.sessions.firstOrNull { it.id == state.activeSessionId }
-        val updated = ChatSession(
-            id = state.activeSessionId,
-            title = state.activeSessionTitle,
+        if (sessionId.isBlank()) return
+        val existing = state.sessions.firstOrNull { it.id == sessionId }
+        val isActive = state.activeSessionId == sessionId
+        val msgs = if (isActive) state.messages else (existing?.messages ?: emptyList())
+        if (msgs.isEmpty()) return
+        val title = if (isActive) state.activeSessionTitle else (existing?.title ?: "新しいチャット")
+        val compSum = if (isActive) state.compactedSummary else (existing?.compactedSummary ?: "")
+        val compBlk = if (isActive) state.compactedBlocks else (existing?.compactedBlocks ?: emptyList())
+        val compCnt = if (isActive) state.compactedCount else (existing?.compactedCount ?: 0)
+        val isStillGen = activeGenSessionId == sessionId
+
+        val updatedForMemory = ChatSession(
+            id = sessionId,
+            title = title,
             createdAtMs = existing?.createdAtMs ?: System.currentTimeMillis(),
             updatedAtMs = System.currentTimeMillis(),
-            messages = state.messages.map { it.copy(isStreaming = false) },
-            compactedSummary = state.compactedSummary,
-            compactedBlocks = state.compactedBlocks,
-            compactedCount = state.compactedCount.coerceIn(0, state.messages.size)
+            messages = if (isStillGen) msgs else msgs.map { it.copy(isStreaming = false) },
+            compactedSummary = compSum,
+            compactedBlocks = compBlk,
+            compactedCount = compCnt.coerceIn(0, msgs.size)
         )
+        val updatedForDisk = updatedForMemory.copy(messages = msgs.map { it.copy(isStreaming = false) })
         _uiState.update { s ->
-            val others = s.sessions.filterNot { it.id == updated.id }
-            s.copy(sessions = listOf(updated) + others)
+            val others = s.sessions.filterNot { it.id == updatedForMemory.id }
+            s.copy(sessions = listOf(updatedForMemory) + others)
         }
         viewModelScope.launch(Dispatchers.IO) {
-            sessionRepo.save(updated)
+            sessionRepo.save(updatedForDisk)
         }
     }
 
     fun releaseVoiceEngineIfIdle() {
         val state = _uiState.value
         if (!state.isVoiceModeActive && !state.isDictating && !voiceController.isRunning && !voiceController.isDictating) {
-            if (voiceEngine.isVadReady || voiceEngine.isSttReady || voiceEngine.isTtsReady) {
+            if (voiceEngine.isVadReady || voiceEngine.isSttReady || voiceEngine.isTtsReady || irodoriTts.isRunning) {
                 viewModelScope.launch(Dispatchers.IO) {
                     runCatching { voiceEngine.release() }
+                    runCatching { irodoriTts.release() }
                 }
             }
         }
@@ -1625,6 +2112,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         voiceController.stopDictation(transcribeCaptured = false)
         voiceController.stop()
         androidTts.release()
+        irodoriTts.release()
         voiceEngine.release()
         viewModelScope.launch { llmManager.close() }
         super.onCleared()

@@ -44,9 +44,9 @@ class SherpaVoiceEngine {
             val vadConfig = VadModelConfig(
                 sileroVadModelConfig = SileroVadModelConfig(
                     model = vadFile.absolutePath,
-                    threshold = 0.50f,
-                    minSilenceDuration = 0.55f,
-                    minSpeechDuration = 0.25f,
+                    threshold = 0.68f,
+                    minSilenceDuration = 0.65f,
+                    minSpeechDuration = 0.40f,
                     windowSize = 512,
                     maxSpeechDuration = 20.0f
                 ),

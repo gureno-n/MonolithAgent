@@ -24,7 +24,9 @@ import com.guenmaru.monolithagent.model.ChatMessage
 import com.guenmaru.monolithagent.model.InteractionMode
 import com.guenmaru.monolithagent.model.MessageRole
 import com.guenmaru.monolithagent.tools.MonolithToolRegistry
+import android.os.Process
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.withContext
@@ -64,6 +66,12 @@ class LiteRtLmEngineManager(
     private var activeSummaryConv: Conversation? = null
     private val isClosed = AtomicBoolean(false)
 
+    @Volatile
+    var resourceLimitActive: Boolean = false
+
+    @Volatile
+    var loadedSessionId: String? = null
+
     val isReady: Boolean get() = engine != null && conversation != null
     val backendLabel: String get() = activeBackendName
     val supportsVision: Boolean get() = activeVisionEnabled
@@ -72,6 +80,7 @@ class LiteRtLmEngineManager(
     suspend fun initialize(
         modelFile: File,
         preferGpu: Boolean = true,
+        enableVision: Boolean = false,
         maxNumTokens: Int = 8192,
         systemPrompt: String = AppSettingsRepository.DEFAULT_SYSTEM_PROMPT,
         enabledToolIds: Set<String> = ToolCatalog.defaultEnabledIds,
@@ -85,17 +94,23 @@ class LiteRtLmEngineManager(
 
             val cacheDir = File(appContext.cacheDir, "litertlm_cache").apply { mkdirs() }
 
-            val attempts: List<Triple<Backend, Backend?, String>> = if (preferGpu) {
-                listOf(
+            val attempts: List<Triple<Backend, Backend?, String>> = when {
+                preferGpu && enableVision -> listOf(
                     Triple(Backend.GPU(), Backend.GPU(), "GPU"),
                     Triple(Backend.GPU(), Backend.CPU(), "GPU"),
                     Triple(Backend.GPU(), null, "GPU"),
                     Triple(Backend.CPU(), Backend.CPU(), "CPU"),
                     Triple(Backend.CPU(), null, "CPU")
                 )
-            } else {
-                listOf(
+                preferGpu && !enableVision -> listOf(
+                    Triple(Backend.GPU(), null, "GPU"),
+                    Triple(Backend.CPU(), null, "CPU")
+                )
+                !preferGpu && enableVision -> listOf(
                     Triple(Backend.CPU(), Backend.CPU(), "CPU"),
+                    Triple(Backend.CPU(), null, "CPU")
+                )
+                else -> listOf(
                     Triple(Backend.CPU(), null, "CPU")
                 )
             }
@@ -377,10 +392,19 @@ class LiteRtLmEngineManager(
                 InteractionMode.VOICE -> "[VOICE_MODE] $userText"
             }
 
+            var appliedThrottle = resourceLimitActive
+            runCatching {
+                Process.setThreadPriority(
+                    if (appliedThrottle) Process.THREAD_PRIORITY_BACKGROUND else Process.THREAD_PRIORITY_DEFAULT
+                )
+            }
+
+            val baseThinkBudget = thinkingBudgetForContext(activeMaxTokens)
+            val effectiveThinkBudget = if (appliedThrottle) minOf(baseThinkBudget, 512) else baseThinkBudget
             val thinkingConfig = when (mode) {
                 InteractionMode.TEXT -> ThinkingConfig(
                     enableThinking = true,
-                    thinkingTokenBudget = thinkingBudgetForContext(activeMaxTokens)
+                    thinkingTokenBudget = effectiveThinkBudget
                 )
                 InteractionMode.VOICE -> ThinkingConfig(enableThinking = false)
             }
@@ -416,7 +440,10 @@ class LiteRtLmEngineManager(
             while (round < 10 && !cancelRequested.get()) {
                 round++
                 val roundText = StringBuilder()
+                val thoughtTail = StringBuilder()
+                val textTail = StringBuilder()
                 val pendingToolCalls = mutableListOf<ToolCall>()
+                var loopTriggered = false
 
                 val roundResult = runCatching {
                     activeConv.sendMessageAsync(
@@ -432,19 +459,52 @@ class LiteRtLmEngineManager(
                     )
                         .catch { throw it }
                         .collect { msg: Message ->
+                            val wantThrottle = resourceLimitActive
+                            if (wantThrottle != appliedThrottle) {
+                                appliedThrottle = wantThrottle
+                                runCatching {
+                                    Process.setThreadPriority(
+                                        if (appliedThrottle) Process.THREAD_PRIORITY_BACKGROUND else Process.THREAD_PRIORITY_DEFAULT
+                                    )
+                                }
+                            }
                             val thoughtChunk = msg.channels["thought"].orEmpty()
                             if (thoughtChunk.isNotEmpty()) {
                                 onThoughtDelta(thoughtChunk)
+                                thoughtTail.append(thoughtChunk)
+                                if (thoughtTail.length > 260) thoughtTail.delete(0, thoughtTail.length - 200)
+                                if (isRepetitionLoop(thoughtTail)) {
+                                    loopTriggered = true
+                                    runCatching { activeConv.cancelProcess() }
+                                    throw RepetitionLoopException()
+                                }
                             }
                             val textChunk = extractText(msg)
                             if (textChunk.isNotEmpty()) {
                                 roundText.append(textChunk)
                                 onTextDelta(textChunk)
+                                textTail.append(textChunk)
+                                if (textTail.length > 260) textTail.delete(0, textTail.length - 200)
+                                if (isRepetitionLoop(textTail)) {
+                                    loopTriggered = true
+                                    runCatching { activeConv.cancelProcess() }
+                                    throw RepetitionLoopException()
+                                }
                             }
                             if (msg.toolCalls.isNotEmpty()) {
                                 pendingToolCalls.addAll(msg.toolCalls)
                             }
+                            if (appliedThrottle) {
+                                delay(10L)
+                            }
                         }
+                }
+                if (loopTriggered || roundResult.exceptionOrNull() is RepetitionLoopException) {
+                    onToolLog("⚠ 反復ループを検知して自動停止")
+                    if (roundText.isBlank()) {
+                        onTextDelta("反復ループを検知したため生成を自動停止しました。プロンプトを短くするか、対象を絞って再試行してください。")
+                    }
+                    break
                 }
                 if (roundResult.isFailure) {
                     val err = roundResult.exceptionOrNull()!!
@@ -477,6 +537,7 @@ class LiteRtLmEngineManager(
                         if (el != null && el.isJsonObject) el.asJsonObject else JsonObject()
                     }.getOrDefault(JsonObject())
 
+                    injectDefaultToolArgs(tc.name, argsObj)
                     val resultEl: JsonElement = runCatching {
                         activeConv.toolManager.execute(tc.name, argsObj)
                     }.getOrElse { err ->
@@ -608,5 +669,62 @@ class LiteRtLmEngineManager(
             }
         }
         return sb.toString()
+    }
+
+    private class RepetitionLoopException : RuntimeException("Repetition loop detected")
+
+    private fun injectDefaultToolArgs(toolName: String, argsObj: JsonObject) {
+        when (toolName) {
+            "readTextFile" -> {
+                if (!argsObj.has("max_chars") && !argsObj.has("maxChars")) {
+                    argsObj.addProperty("max_chars", 8000)
+                }
+            }
+            "fetchWebPage" -> {
+                if (!argsObj.has("max_chars") && !argsObj.has("maxChars")) {
+                    argsObj.addProperty("max_chars", 4000)
+                }
+            }
+            "webSearch" -> {
+                if (!argsObj.has("max_results") && !argsObj.has("maxResults")) {
+                    argsObj.addProperty("max_results", 5)
+                }
+            }
+            "writeTextFile" -> {
+                if (!argsObj.has("append")) {
+                    argsObj.addProperty("append", false)
+                }
+            }
+            "listFiles" -> {
+                if (!argsObj.has("path")) {
+                    argsObj.addProperty("path", "")
+                }
+            }
+            "runTermuxCommand" -> {
+                if (!argsObj.has("arguments_csv") && !argsObj.has("argumentsCsv")) {
+                    argsObj.addProperty("arguments_csv", "")
+                }
+            }
+        }
+    }
+
+    private fun isRepetitionLoop(buf: CharSequence): Boolean {
+        val len = buf.length
+        if (len < 48) return false
+        val tail = buf.subSequence((len - 160).coerceAtLeast(0), len).toString()
+        val tLen = tail.length
+        for (unitLen in 1..16) {
+            val minRepeats = if (unitLen <= 3) 14 else 6
+            if (tLen < unitLen * minRepeats) continue
+            val unit = tail.substring(tLen - unitLen, tLen)
+            var repeats = 1
+            var pos = tLen - unitLen * 2
+            while (pos >= 0 && tail.regionMatches(pos, unit, 0, unitLen)) {
+                repeats++
+                if (repeats >= minRepeats) return true
+                pos -= unitLen
+            }
+        }
+        return false
     }
 }
