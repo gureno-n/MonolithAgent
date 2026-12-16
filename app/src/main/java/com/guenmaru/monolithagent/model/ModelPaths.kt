@@ -188,26 +188,28 @@ object ModelPaths {
 
     private fun findIrodoriModel(roots: List<File>): File? {
         for (root in roots) {
-            findFirstByExtension(File(root, "tts/irodori"), ".gguf")?.let { return it }
-            findIrodoriGgufInDir(File(root, "tts"))?.let { return it }
-            findIrodoriGgufInDir(root)?.let { return it }
+            findIrodoriModelInDir(File(root, "tts/irodori"), requireNameMatch = false)?.let { return it }
+            findIrodoriModelInDir(File(root, "tts"), requireNameMatch = true)?.let { return it }
+            findIrodoriModelInDir(root, requireNameMatch = true)?.let { return it }
         }
         val downloads = runCatching {
             Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
         }.getOrNull()
         if (downloads != null) {
-            findIrodoriGgufInDir(downloads)?.let { return it }
+            findIrodoriModelInDir(downloads, requireNameMatch = true)?.let { return it }
         }
         return null
     }
 
-    private fun findIrodoriGgufInDir(dir: File): File? {
+    private fun findIrodoriModelInDir(dir: File, requireNameMatch: Boolean): File? {
         if (!dir.exists() || !dir.isDirectory) return null
         return dir.listFiles()
             ?.filter {
                 it.isFile &&
                     it.name.endsWith(".gguf", ignoreCase = true) &&
-                    it.name.contains("irodori", ignoreCase = true)
+                    !it.name.endsWith(".voice.gguf", ignoreCase = true) &&
+                    it.length() > 10L * 1024 * 1024 &&
+                    (!requireNameMatch || it.name.contains("irodori", ignoreCase = true))
             }
             ?.sortedByDescending { it.lastModified() }
             ?.firstOrNull()

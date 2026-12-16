@@ -555,7 +555,7 @@ fun SettingsScreen(
                             color = colors.textSecondary,
                             fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace,
-                            maxLines = 1
+                            maxLines = 2
                         )
                     }
                 }
