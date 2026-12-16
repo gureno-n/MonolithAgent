@@ -525,6 +525,15 @@ fun SettingsScreen(
                         Spacer(Modifier.width(6.dp))
                         Text("テスト", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     }
+                    if (state.statusBanner.isNotBlank()) {
+                        Text(
+                            text = state.statusBanner,
+                            color = colors.textSecondary,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1
+                        )
+                    }
                 }
 
                 // 4. System Prompt

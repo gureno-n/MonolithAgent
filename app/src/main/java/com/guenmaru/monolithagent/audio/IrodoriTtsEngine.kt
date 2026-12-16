@@ -30,7 +30,7 @@ class IrodoriTtsEngine(private val context: Context) {
             "c" to "preset-73.voice.gguf"
         )
         val VOICE_OPTIONS: List<Pair<String, String>> = listOf(
-            "none" to "標準",
+            "none" to "ランダム",
             "a" to "声A",
             "b" to "声B",
             "c" to "声C"
@@ -48,6 +48,10 @@ class IrodoriTtsEngine(private val context: Context) {
 
     @Volatile
     var sampleRate: Int = 44100
+        private set
+
+    @Volatile
+    var lastError: String? = null
         private set
 
     val isRunning: Boolean
@@ -136,6 +140,7 @@ class IrodoriTtsEngine(private val context: Context) {
         modelFile: File,
         text: String,
         voice: String = "a",
+        speed: Float = 1.0f,
         seed: Int = 1,
         shouldContinue: () -> Boolean = { true },
         onChunk: (FloatArray, Int) -> Unit
@@ -144,15 +149,18 @@ class IrodoriTtsEngine(private val context: Context) {
         if (cleaned.isEmpty()) return false
 
         synchronized(workerLock) {
+            lastError = null
             try {
                 ensureConnectedLocked(modelFile)
                 val id = requestCounter.incrementAndGet().toString()
-                val safeVoice = if (voice in setOf("none", "a", "b", "c")) voice else "none"
+                val safeVoice = if (voice in setOf("none", "a", "b", "c")) voice else "a"
+                val safeSpeed = speed.coerceIn(0.7f, 1.5f).toDouble()
                 val req = JSONObject()
                     .put("type", "synthesize")
                     .put("id", id)
                     .put("text", cleaned)
                     .put("voice", safeVoice)
+                    .put("speed", safeSpeed)
                     .put("seed", seed)
 
                 val out = requests ?: throw IOException("Worker stdin unavailable")
@@ -194,6 +202,7 @@ class IrodoriTtsEngine(private val context: Context) {
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Irodori synthesis failed", e)
+                lastError = e.message?.take(80) ?: e.javaClass.simpleName
                 destroyWorkerLocked()
                 return false
             }
@@ -204,11 +213,12 @@ class IrodoriTtsEngine(private val context: Context) {
         modelFile: File,
         text: String,
         voice: String = "a",
+        speed: Float = 1.0f,
         seed: Int = 1
     ): Pair<FloatArray, Int>? {
         val chunks = mutableListOf<FloatArray>()
         var total = 0
-        val ok = synthesizeStreaming(modelFile, text, voice, seed) { chunk, _ ->
+        val ok = synthesizeStreaming(modelFile, text, voice, speed, seed) { chunk, _ ->
             chunks.add(chunk)
             total += chunk.size
         }

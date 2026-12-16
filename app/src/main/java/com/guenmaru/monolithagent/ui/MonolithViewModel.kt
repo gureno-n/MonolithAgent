@@ -273,6 +273,13 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         androidTts = androidTts,
         irodoriTts = irodoriTts,
         irodoriModelFileProvider = { _uiState.value.inventory?.irodoriModelFile ?: ModelPaths.scan(application).irodoriModelFile },
+        ensureKokoroReady = {
+            val inv = _uiState.value.inventory ?: ModelPaths.scan(application)
+            if (inv.isTtsReady) {
+                runCatching { voiceEngine.ensureTtsLoaded(inv) }
+            }
+            voiceEngine.isTtsReady
+        },
         scope = viewModelScope,
         onStateChanged = { state ->
             _uiState.update { it.copy(voiceState = state) }
@@ -639,7 +646,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     statusBanner = if (freshInv.isIrodoriReady) {
                         "TTS: Irodori (${freshInv.irodoriModelFile?.name})"
                     } else {
-                        "Irodori GGUF未配置 (Downloadへ配置)"
+                        "Irodori GGUF未配置 (MonolithModelsへ配置)"
                     }
                 )
             }
@@ -701,15 +708,17 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     }
                     _uiState.update { it.copy(inventory = freshInv, statusBanner = "Irodori 合成中...") }
                     val t0 = android.os.SystemClock.elapsedRealtime()
-                    val result = irodoriTts.synthesize(modelFile, sample, state.irodoriVoice)
+                    val result = irodoriTts.synthesize(modelFile, sample, state.irodoriVoice, state.ttsSpeechRate)
                     if (result != null && result.first.isNotEmpty()) {
                         val genSec = (android.os.SystemClock.elapsedRealtime() - t0) / 1000.0
                         val durSec = result.first.size.toDouble() / result.second.toDouble()
+                        val voiceLabel = IrodoriTtsEngine.VOICE_OPTIONS.firstOrNull { it.first == state.irodoriVoice }?.second ?: state.irodoriVoice
                         _uiState.update {
                             it.copy(
                                 statusBanner = String.format(
                                     java.util.Locale.US,
-                                    "Irodori %.2fs / 音声 %.2fs",
+                                    "Irodori(%s) %.2fs / %.2fs",
+                                    voiceLabel,
                                     genSec,
                                     durSec
                                 )
@@ -718,18 +727,29 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                         playOneShotSamples(result.first, result.second)
                         scheduleVoiceEngineAutoRelease(20_000L)
                     } else {
-                        _uiState.update { it.copy(statusBanner = "Irodori 合成失敗") }
+                        val detail = irodoriTts.lastError?.let { ": $it" } ?: ""
+                        _uiState.update { it.copy(statusBanner = "Irodori 合成失敗$detail") }
                     }
                 }
                 TtsEngineMode.KOKORO -> {
+                    val freshInv = _uiState.value.inventory?.takeIf { it.isTtsReady } ?: ModelPaths.scan(getApplication())
+                    if (!freshInv.isTtsReady) {
+                        _uiState.update { it.copy(inventory = freshInv, statusBanner = "Kokoroモデル未配置 (MonolithModels/tts/kokoro)") }
+                        return@launch
+                    }
+                    if (!voiceEngine.isTtsReady) {
+                        _uiState.update { it.copy(inventory = freshInv, statusBanner = "Kokoro 読込中...") }
+                        runCatching { voiceEngine.ensureTtsLoaded(freshInv) }
+                    }
                     val generated = runCatching {
                         voiceEngine.synthesize(sample, state.ttsSpeakerId, state.ttsSpeechRate)
                     }.getOrNull()
                     if (generated != null && generated.samples.isNotEmpty()) {
-                        _uiState.update { it.copy(statusBanner = "Kokoro (#${state.ttsSpeakerId}) 合成成功 (${generated.samples.size} samples)") }
+                        _uiState.update { it.copy(statusBanner = "Kokoro (#${state.ttsSpeakerId}) 再生中") }
                         playOneShotSamples(generated.samples, voiceEngine.ttsSampleRate)
+                        scheduleVoiceEngineAutoRelease(20_000L)
                     } else {
-                        _uiState.update { it.copy(statusBanner = "Kokoro合成失敗 → Android標準TTSを推奨") }
+                        _uiState.update { it.copy(statusBanner = "Kokoro合成失敗") }
                     }
                 }
             }
@@ -1430,7 +1450,9 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
 
         // Always allocate a voice epoch so toggling voice mode ON/OFF mid-stream works seamlessly
         val voiceEpoch = voiceController.markGenerationStarted()
-        val chunker = SentenceChunker()
+        val chunker = SentenceChunker(
+            minClauseChars = if (stateNow.ttsEngineMode == TtsEngineMode.IRODORI) 24 else 6
+        )
 
         val selectedOpt = activeModelOption(stateNow)
         val priorHistory = targetPriorMessages.drop(targetCompactedCount.coerceIn(0, targetPriorMessages.size))
@@ -1764,6 +1786,11 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     }
                 }
             } else {
+                if (_uiState.value.ttsEngineMode == TtsEngineMode.KOKORO && !voiceEngine.isTtsReady && inv.isTtsReady) {
+                    viewModelScope.launch(Dispatchers.IO) {
+                        runCatching { voiceEngine.ensureTtsLoaded(inv) }
+                    }
+                }
                 val started = voiceController.start(currentlyGenerating = _uiState.value.isGenerating)
                 _uiState.update {
                     it.copy(

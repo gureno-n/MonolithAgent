@@ -37,6 +37,7 @@ class VoicePipelineController(
     private val androidTts: AndroidTtsEngine,
     private val irodoriTts: IrodoriTtsEngine,
     private val irodoriModelFileProvider: () -> File?,
+    private val ensureKokoroReady: () -> Boolean = { false },
     private val scope: CoroutineScope,
     private val onStateChanged: (VoiceState) -> Unit,
     private val onBargeIn: () -> Unit,
@@ -359,6 +360,7 @@ class VoicePipelineController(
                                 modelFile = modelFile,
                                 text = clause,
                                 voice = irodoriVoice,
+                                speed = ttsSpeed,
                                 shouldContinue = { running.get() && epoch == activeGenerationEpoch.get() }
                             ) { chunk, rate ->
                                 if (running.get() && epoch == activeGenerationEpoch.get()) {
@@ -378,6 +380,9 @@ class VoicePipelineController(
                         }
                     }
                     TtsEngineMode.KOKORO -> {
+                        if (!voiceEngine.isTtsReady) {
+                            runCatching { ensureKokoroReady() }
+                        }
                         if (voiceEngine.isTtsReady) {
                             val generated = runCatching {
                                 voiceEngine.synthesize(clause, ttsSpeakerId, ttsSpeed)
