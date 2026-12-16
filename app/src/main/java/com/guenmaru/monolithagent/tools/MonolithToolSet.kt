@@ -69,7 +69,7 @@ class WebSearchTool(private val core: MonolithToolCore) : ToolSet {
     @Tool(description = "Search the web and latest news (Google News RSS + DuckDuckGo). Returns concrete dated headlines, sources, URLs, and snippets.")
     fun webSearch(
         @ToolParam(description = "Concise search keywords (avoid filler words like まとめ).") query: String,
-        @ToolParam(description = "Maximum number of results to return (1 to 8, default 5).") maxResults: Int
+        @ToolParam(description = "Maximum number of results to return (1 to 8, default 5).") maxResults: Int = 5
     ): Map<String, Any> = core.webSearch(query, maxResults)
 }
 
@@ -77,14 +77,14 @@ class FetchWebPageTool(private val core: MonolithToolCore) : ToolSet {
     @Tool(description = "Fetch and extract readable plain text from an https:// web page URL.")
     fun fetchWebPage(
         @ToolParam(description = "Full https:// URL to read.") url: String,
-        @ToolParam(description = "Maximum characters to return (default 4000, max 10000).") maxChars: Int
+        @ToolParam(description = "Maximum characters to return (default 4000, max 10000).") maxChars: Int = 4000
     ): Map<String, Any> = core.fetchWebPage(url, maxChars)
 }
 
 class ListFilesTool(private val core: MonolithToolCore) : ToolSet {
     @Tool(description = "List files and folders in Android internal storage (/storage/emulated/0). Pass empty string or relative path like 'Documents' or 'Download'.")
     fun listFiles(
-        @ToolParam(description = "Relative path from internal storage root (e.g. '', 'Documents', 'Download') or absolute path.") path: String
+        @ToolParam(description = "Relative path from internal storage root (e.g. '', 'Documents', 'Download') or absolute path.") path: String = ""
     ): Map<String, Any> = core.listFiles(path)
 }
 
@@ -123,7 +123,7 @@ class ReadTextFileTool(private val core: MonolithToolCore) : ToolSet {
     @Tool(description = "Read a UTF-8 text file (Markdown, txt, json, code, etc.) from Android internal storage.")
     fun readTextFile(
         @ToolParam(description = "Relative path from /storage/emulated/0 or absolute path.") path: String,
-        @ToolParam(description = "Maximum characters to return (default 8000, max 20000).") maxChars: Int
+        @ToolParam(description = "Maximum characters to return (default 8000, max 20000).") maxChars: Int = 8000
     ): Map<String, Any> = core.readTextFile(path, maxChars)
 }
 
@@ -132,7 +132,7 @@ class WriteTextFileTool(private val core: MonolithToolCore) : ToolSet {
     fun writeTextFile(
         @ToolParam(description = "Relative path from /storage/emulated/0 or absolute path.") path: String,
         @ToolParam(description = "Text content to write.") content: String,
-        @ToolParam(description = "If true, append to the end of the file; if false, overwrite.") append: Boolean
+        @ToolParam(description = "If true, append to the end of the file; if false, overwrite.") append: Boolean = false
     ): Map<String, Any> = core.writeTextFile(path, content, append)
 }
 
@@ -181,7 +181,7 @@ class TermuxTool(private val core: MonolithToolCore) : ToolSet {
     @Tool(description = "Run a command inside Termux and wait for stdout, stderr, and exitCode (requires Termux allow-external-apps=true). You may pass either an executable path + argumentsCsv, or a shell command string directly in commandPath with empty argumentsCsv.")
     fun runTermuxCommand(
         @ToolParam(description = "Termux executable path (e.g. /data/data/com.termux/files/usr/bin/python) OR a bash command string (e.g. 'python3 --version').") commandPath: String,
-        @ToolParam(description = "Optional comma-separated arguments (leave empty when passing a full bash command in commandPath).") argumentsCsv: String
+        @ToolParam(description = "Optional comma-separated arguments (leave empty when passing a full bash command in commandPath).") argumentsCsv: String = ""
     ): Map<String, Any> = core.runTermuxCommand(commandPath, argumentsCsv)
 }
 

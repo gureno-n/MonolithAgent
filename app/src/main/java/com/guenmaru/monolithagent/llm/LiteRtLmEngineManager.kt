@@ -440,7 +440,10 @@ class LiteRtLmEngineManager(
             while (round < 10 && !cancelRequested.get()) {
                 round++
                 val roundText = StringBuilder()
+                val thoughtTail = StringBuilder()
+                val textTail = StringBuilder()
                 val pendingToolCalls = mutableListOf<ToolCall>()
+                var loopTriggered = false
 
                 val roundResult = runCatching {
                     activeConv.sendMessageAsync(
@@ -468,11 +471,25 @@ class LiteRtLmEngineManager(
                             val thoughtChunk = msg.channels["thought"].orEmpty()
                             if (thoughtChunk.isNotEmpty()) {
                                 onThoughtDelta(thoughtChunk)
+                                thoughtTail.append(thoughtChunk)
+                                if (thoughtTail.length > 260) thoughtTail.delete(0, thoughtTail.length - 200)
+                                if (isRepetitionLoop(thoughtTail)) {
+                                    loopTriggered = true
+                                    runCatching { activeConv.cancelProcess() }
+                                    throw RepetitionLoopException()
+                                }
                             }
                             val textChunk = extractText(msg)
                             if (textChunk.isNotEmpty()) {
                                 roundText.append(textChunk)
                                 onTextDelta(textChunk)
+                                textTail.append(textChunk)
+                                if (textTail.length > 260) textTail.delete(0, textTail.length - 200)
+                                if (isRepetitionLoop(textTail)) {
+                                    loopTriggered = true
+                                    runCatching { activeConv.cancelProcess() }
+                                    throw RepetitionLoopException()
+                                }
                             }
                             if (msg.toolCalls.isNotEmpty()) {
                                 pendingToolCalls.addAll(msg.toolCalls)
@@ -481,6 +498,13 @@ class LiteRtLmEngineManager(
                                 delay(10L)
                             }
                         }
+                }
+                if (loopTriggered || roundResult.exceptionOrNull() is RepetitionLoopException) {
+                    onToolLog("⚠ 反復ループを検知して自動停止")
+                    if (roundText.isBlank()) {
+                        onTextDelta("反復ループを検知したため生成を自動停止しました。プロンプトを短くするか、対象を絞って再試行してください。")
+                    }
+                    break
                 }
                 if (roundResult.isFailure) {
                     val err = roundResult.exceptionOrNull()!!
@@ -513,6 +537,7 @@ class LiteRtLmEngineManager(
                         if (el != null && el.isJsonObject) el.asJsonObject else JsonObject()
                     }.getOrDefault(JsonObject())
 
+                    injectDefaultToolArgs(tc.name, argsObj)
                     val resultEl: JsonElement = runCatching {
                         activeConv.toolManager.execute(tc.name, argsObj)
                     }.getOrElse { err ->
@@ -644,5 +669,62 @@ class LiteRtLmEngineManager(
             }
         }
         return sb.toString()
+    }
+
+    private class RepetitionLoopException : RuntimeException("Repetition loop detected")
+
+    private fun injectDefaultToolArgs(toolName: String, argsObj: JsonObject) {
+        when (toolName) {
+            "readTextFile" -> {
+                if (!argsObj.has("max_chars") && !argsObj.has("maxChars")) {
+                    argsObj.addProperty("max_chars", 8000)
+                }
+            }
+            "fetchWebPage" -> {
+                if (!argsObj.has("max_chars") && !argsObj.has("maxChars")) {
+                    argsObj.addProperty("max_chars", 4000)
+                }
+            }
+            "webSearch" -> {
+                if (!argsObj.has("max_results") && !argsObj.has("maxResults")) {
+                    argsObj.addProperty("max_results", 5)
+                }
+            }
+            "writeTextFile" -> {
+                if (!argsObj.has("append")) {
+                    argsObj.addProperty("append", false)
+                }
+            }
+            "listFiles" -> {
+                if (!argsObj.has("path")) {
+                    argsObj.addProperty("path", "")
+                }
+            }
+            "runTermuxCommand" -> {
+                if (!argsObj.has("arguments_csv") && !argsObj.has("argumentsCsv")) {
+                    argsObj.addProperty("arguments_csv", "")
+                }
+            }
+        }
+    }
+
+    private fun isRepetitionLoop(buf: CharSequence): Boolean {
+        val len = buf.length
+        if (len < 48) return false
+        val tail = buf.subSequence((len - 160).coerceAtLeast(0), len).toString()
+        val tLen = tail.length
+        for (unitLen in 1..16) {
+            val minRepeats = if (unitLen <= 3) 14 else 6
+            if (tLen < unitLen * minRepeats) continue
+            val unit = tail.substring(tLen - unitLen, tLen)
+            var repeats = 1
+            var pos = tLen - unitLen * 2
+            while (pos >= 0 && tail.regionMatches(pos, unit, 0, unitLen)) {
+                repeats++
+                if (repeats >= minRepeats) return true
+                pos -= unitLen
+            }
+        }
+        return false
     }
 }
