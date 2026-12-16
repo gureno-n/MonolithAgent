@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -387,6 +388,8 @@ private fun MonolithScreenContent(
                     val perfLabel = buildString {
                         if (state.profiler.tokensPerSec > 0f) {
                             append(String.format(Locale.US, "%.1ft/s", state.profiler.tokensPerSec))
+                        } else if (state.profiler.appRamMb >= 1024) {
+                            append(String.format(Locale.US, "RAM:%.1fG", state.profiler.appRamMb / 1024f))
                         } else if (state.profiler.appRamMb > 0) {
                             append("RAM:${state.profiler.appRamMb}M")
                         } else {
@@ -2108,9 +2111,14 @@ private fun ProfilerDialog(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    val appRamStr = if (profiler.appRamMb >= 1024) {
+                        String.format(Locale.US, "%.2f GB", profiler.appRamMb / 1024f)
+                    } else {
+                        "${profiler.appRamMb} MB"
+                    }
                     ProfilerMetricCard(
                         label = "APP RAM",
-                        value = "${profiler.appRamMb} MB",
+                        value = appRamStr,
                         modifier = Modifier.weight(1f)
                     )
                     ProfilerMetricCard(
@@ -2133,11 +2141,83 @@ private fun ProfilerDialog(
                             fontWeight = FontWeight.Bold
                         )
                     }
-                    LinearProgressIndicator(
-                        progress = { ramRatio },
-                        modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
-                        color = if (profiler.isLowMemory) colors.accentDanger else colors.accentPrimary,
-                        trackColor = colors.border
+                    val totalF = profiler.totalRamMb.coerceAtLeast(1).toFloat()
+                    val appClampedMb = profiler.appRamMb.coerceIn(0, usedRamMb)
+                    val otherUsedMb = (usedRamMb - appClampedMb).coerceAtLeast(0)
+                    val appFrac = (appClampedMb / totalF).coerceIn(0f, 1f)
+                    val otherFrac = (otherUsedMb / totalF).coerceIn(0f, (1f - appFrac).coerceAtLeast(0f))
+                    val freeFrac = (1f - appFrac - otherFrac).coerceAtLeast(0f)
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(7.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(colors.border)
+                    ) {
+                        if (appFrac > 0.002f) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxHeight()
+                                    .weight(appFrac)
+                                    .background(if (profiler.isLowMemory) colors.accentDanger else colors.accentPrimary)
+                            )
+                        }
+                        if (otherFrac > 0.002f) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxHeight()
+                                    .weight(otherFrac)
+                                    .background(colors.textSecondary.copy(alpha = 0.45f))
+                            )
+                        }
+                        if (freeFrac > 0.002f) {
+                            Spacer(modifier = Modifier.weight(freeFrac))
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(RoundedCornerShape(2.dp))
+                                    .background(if (profiler.isLowMemory) colors.accentDanger else colors.accentPrimary)
+                            )
+                            Text(
+                                text = String.format(Locale.US, "APP %.1fG", appClampedMb / 1024f),
+                                color = colors.accentPrimary,
+                                fontSize = 9.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(RoundedCornerShape(2.dp))
+                                    .background(colors.textSecondary.copy(alpha = 0.45f))
+                            )
+                            Text(
+                                text = String.format(Locale.US, "OTHER %.1fG", otherUsedMb / 1024f),
+                                color = colors.textSecondary,
+                                fontSize = 9.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+                    }
+                }
+                if (profiler.appRssMb > 0 || profiler.appGpuRamMb > 0) {
+                    val rssStr = if (profiler.appRssMb >= 1024) String.format(Locale.US, "%.2fG", profiler.appRssMb / 1024f) else "${profiler.appRssMb}M"
+                    val gpuStr = if (profiler.appGpuRamMb >= 1024) String.format(Locale.US, "%.2fG", profiler.appGpuRamMb / 1024f) else "${profiler.appGpuRamMb}M"
+                    Text(
+                        text = "RSS: $rssStr · GPU/GFX: $gpuStr",
+                        color = colors.textSecondary,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace
                     )
                 }
                 if (profiler.lastOutputTokens > 0) {

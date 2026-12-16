@@ -67,6 +67,8 @@ data class ProfilerSnapshot(
     val lastOutputTokens: Int = 0,
     val lastDurationMs: Long = 0L,
     val appRamMb: Int = 0,
+    val appGpuRamMb: Int = 0,
+    val appRssMb: Int = 0,
     val availRamMb: Int = 0,
     val totalRamMb: Int = 0,
     val isLowMemory: Boolean = false,
@@ -1796,10 +1798,48 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
 
         val totalMb = (memInfo.totalMem / (1024L * 1024L)).toInt().coerceAtLeast(1)
         val availMb = (memInfo.availMem / (1024L * 1024L)).toInt().coerceAtLeast(0)
-        val appRamMb = runCatching {
-            val pssKb = am?.getProcessMemoryInfo(intArrayOf(Process.myPid()))?.firstOrNull()?.totalPss ?: 0
-            if (pssKb > 0) pssKb / 1024 else ((Debug.getNativeHeapAllocatedSize() + Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) / (1024L * 1024L)).toInt()
-        }.getOrDefault(0)
+        val (appRamMb, appGpuRamMb, appRssMb) = runCatching {
+            // In-process Debug.getMemoryInfo is NOT throttled like ActivityManager.getProcessMemoryInfo
+            val dbgInfo = Debug.MemoryInfo()
+            Debug.getMemoryInfo(dbgInfo)
+            val totalPssKb = dbgInfo.totalPss.coerceAtLeast(0)
+            val swapKb = dbgInfo.getMemoryStat("summary.total-swap")?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+            val gfxKb = dbgInfo.getMemoryStat("summary.graphics")?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+
+            // Read /proc/self/status for VmRSS & VmSwap (includes mmap'd .litertlm / .onnx model weights)
+            var vmRssKb = 0
+            var vmSwapKb = 0
+            runCatching {
+                File("/proc/self/status").forEachLine { line ->
+                    when {
+                        line.startsWith("VmRSS:") -> {
+                            vmRssKb = line.substringAfter("VmRSS:").trim().substringBefore(" ").toIntOrNull() ?: 0
+                        }
+                        line.startsWith("VmSwap:") -> {
+                            vmSwapKb = line.substringAfter("VmSwap:").trim().substringBefore(" ").toIntOrNull() ?: 0
+                        }
+                    }
+                }
+            }
+
+            // Optional Qualcomm Adreno KGSL GPU memory if readable
+            val kgslKb = runCatching {
+                val f = File("/sys/class/kgsl/kgsl-3d0/proc/${Process.myPid()}/gpumem_mapped")
+                if (f.canRead()) (f.readText().trim().toLongOrNull() ?: 0L).div(1024L).toInt().coerceAtLeast(0) else 0
+            }.getOrDefault(0)
+
+            val gpuBestKb = maxOf(gfxKb, kgslKb)
+            val pssWithSwapKb = totalPssKb + swapKb
+            val rssWithGpuKb = vmRssKb + vmSwapKb + gpuBestKb
+            val totalKb = maxOf(pssWithSwapKb, rssWithGpuKb)
+
+            val finalTotalMb = if (totalKb > 0) {
+                totalKb / 1024
+            } else {
+                ((Debug.getNativeHeapAllocatedSize() + Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) / (1024L * 1024L)).toInt()
+            }
+            Triple(finalTotalMb, gpuBestKb / 1024, (vmRssKb + vmSwapKb) / 1024)
+        }.getOrDefault(Triple(0, 0, 0))
 
         val thermal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val pm = app.getSystemService(Context.POWER_SERVICE) as? PowerManager
@@ -1830,6 +1870,8 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             st.copy(
                 profiler = st.profiler.copy(
                     appRamMb = appRamMb,
+                    appGpuRamMb = appGpuRamMb,
+                    appRssMb = appRssMb,
                     availRamMb = availMb,
                     totalRamMb = totalMb,
                     isLowMemory = memInfo.lowMemory,
