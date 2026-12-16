@@ -402,9 +402,15 @@ private fun MonolithScreenContent(
                         ok = !state.profiler.isLowMemory && state.profiler.thermalLabel != "HIGH" && state.profiler.thermalLabel != "CRIT",
                         onClick = { viewModel.setShowProfilerDialog(true) }
                     )
-                    if (state.supportsVision) {
-                        StatusBadge("VISION", true)
-                    }
+                    StatusBadge(
+                        label = if (state.supportsVision) "VISION:ON" else "VISION:OFF",
+                        ok = state.supportsVision,
+                        onClick = {
+                            if (!state.isGenerating && !state.isInitializing) {
+                                viewModel.setVisionEnabled(!state.visionEnabled)
+                            }
+                        }
+                    )
                     StatusBadge("VAD", state.inventory?.isVadReady == true)
                     StatusBadge("STT", state.inventory?.isSttReady == true)
                     val ttsLabel = if (state.ttsEngineMode == TtsEngineMode.ANDROID) {

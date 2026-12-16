@@ -80,6 +80,7 @@ class LiteRtLmEngineManager(
     suspend fun initialize(
         modelFile: File,
         preferGpu: Boolean = true,
+        enableVision: Boolean = false,
         maxNumTokens: Int = 8192,
         systemPrompt: String = AppSettingsRepository.DEFAULT_SYSTEM_PROMPT,
         enabledToolIds: Set<String> = ToolCatalog.defaultEnabledIds,
@@ -93,17 +94,23 @@ class LiteRtLmEngineManager(
 
             val cacheDir = File(appContext.cacheDir, "litertlm_cache").apply { mkdirs() }
 
-            val attempts: List<Triple<Backend, Backend?, String>> = if (preferGpu) {
-                listOf(
+            val attempts: List<Triple<Backend, Backend?, String>> = when {
+                preferGpu && enableVision -> listOf(
                     Triple(Backend.GPU(), Backend.GPU(), "GPU"),
                     Triple(Backend.GPU(), Backend.CPU(), "GPU"),
                     Triple(Backend.GPU(), null, "GPU"),
                     Triple(Backend.CPU(), Backend.CPU(), "CPU"),
                     Triple(Backend.CPU(), null, "CPU")
                 )
-            } else {
-                listOf(
+                preferGpu && !enableVision -> listOf(
+                    Triple(Backend.GPU(), null, "GPU"),
+                    Triple(Backend.CPU(), null, "CPU")
+                )
+                !preferGpu && enableVision -> listOf(
                     Triple(Backend.CPU(), Backend.CPU(), "CPU"),
+                    Triple(Backend.CPU(), null, "CPU")
+                )
+                else -> listOf(
                     Triple(Backend.CPU(), null, "CPU")
                 )
             }

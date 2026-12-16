@@ -99,6 +99,7 @@ data class MonolithUiState(
     val enabledToolIds: Set<String> = ToolCatalog.defaultEnabledIds,
     val autoCompactEnabled: Boolean = true,
     val resourceLimitMode: ResourceLimitMode = ResourceLimitMode.AUTO,
+    val visionEnabled: Boolean = false,
     val isAppInBackground: Boolean = false,
     val profiler: ProfilerSnapshot = ProfilerSnapshot(),
     val showProfilerDialog: Boolean = false,
@@ -152,6 +153,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             enabledToolIds = initialSettings.enabledToolIds,
             autoCompactEnabled = initialSettings.autoCompactEnabled,
             resourceLimitMode = initialSettings.resourceLimitMode,
+            visionEnabled = initialSettings.visionEnabled,
             memoryFolderPath = initialSettings.memoryFolderPath,
             exportFolderPath = initialSettings.exportFolderPath,
             archiveFolderPath = initialSettings.archiveFolderPath,
@@ -269,6 +271,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
     }
 
     private var activeGenJob: Job? = null
+    private var voiceIdleReleaseJob: Job? = null
 
     init {
         androidTts.initialize { ready ->
@@ -883,6 +886,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 val res = llmManager.initialize(
                     modelFile = inv.llmModelFile!!,
                     preferGpu = true,
+                    enableVision = stateSnap.visionEnabled,
                     maxNumTokens = targetTokens,
                     systemPrompt = stateSnap.systemPrompt,
                     enabledToolIds = stateSnap.enabledToolIds,
@@ -894,6 +898,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     llmOk = true
                     backend = chosen
                     visionOk = llmManager.supportsVision
+                    llmManager.loadedSessionId = stateSnap.activeSessionId
                 }.onFailure { err ->
                     banner = "LLM初期化エラー(${targetTokens / 1024}K): ${err.message}"
                 }
@@ -1582,6 +1587,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             }
             return
         }
+        voiceIdleReleaseJob?.cancel()
         val startAction = {
             val started = voiceController.startDictation(
                 onStatusChanged = { st ->
@@ -1594,6 +1600,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 },
                 onFinished = {
                     _uiState.update { it.copy(isDictating = false, dictationStatus = "") }
+                    scheduleVoiceEngineAutoRelease(20_000L)
                 }
             )
             _uiState.update { it.copy(isDictating = started, dictationStatus = if (started) it.dictationStatus else "") }
@@ -1625,7 +1632,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         }
         if (_uiState.value.isVoiceModeActive) {
             voiceController.stopDictation(transcribeCaptured = false)
-        voiceController.stop()
+            voiceController.stop()
             _uiState.update {
                 it.copy(
                     isVoiceModeActive = false,
@@ -1633,7 +1640,9 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     statusBanner = ""
                 )
             }
+            scheduleVoiceEngineAutoRelease(20_000L)
         } else {
+            voiceIdleReleaseJob?.cancel()
             val inv = _uiState.value.inventory
             if (inv == null || !inv.isVadReady || !inv.isSttReady) {
                 _uiState.update {
@@ -1785,8 +1794,30 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         refreshProfilerMetrics()
     }
 
+    fun setVisionEnabled(enabled: Boolean) {
+        if (_uiState.value.visionEnabled == enabled) return
+        settingsRepo.saveVisionEnabled(enabled)
+        _uiState.update { it.copy(visionEnabled = enabled) }
+        val isRemote = activeModelOption(_uiState.value).provider == LlmProvider.REMOTE
+        if (!isRemote && !_uiState.value.isGenerating && !_uiState.value.isInitializing) {
+            refreshAndInitializeModels()
+        }
+    }
+
+    private fun scheduleVoiceEngineAutoRelease(delayMs: Long = 20_000L) {
+        voiceIdleReleaseJob?.cancel()
+        voiceIdleReleaseJob = viewModelScope.launch(Dispatchers.IO) {
+            kotlinx.coroutines.delay(delayMs)
+            releaseVoiceEngineIfIdle()
+            refreshProfilerMetrics()
+        }
+    }
+
     fun setAppInBackground(inBackground: Boolean) {
         _uiState.update { it.copy(isAppInBackground = inBackground) }
+        if (inBackground) {
+            releaseVoiceEngineIfIdle()
+        }
         refreshProfilerMetrics()
     }
 

@@ -96,6 +96,7 @@ data class AppSettingsData(
     val enabledToolIds: Set<String> = ToolCatalog.defaultEnabledIds,
     val autoCompactEnabled: Boolean = true,
     val resourceLimitMode: ResourceLimitMode = ResourceLimitMode.AUTO,
+    val visionEnabled: Boolean = false,
     val memoryFolderPath: String = AppSettingsRepository.DEFAULT_MEMORY_FOLDER_PATH,
     val exportFolderPath: String = AppSettingsRepository.DEFAULT_EXPORT_FOLDER_PATH,
     val archiveFolderPath: String = AppSettingsRepository.DEFAULT_ARCHIVE_FOLDER_PATH
@@ -170,6 +171,7 @@ class AppSettingsRepository(context: Context) {
             enabledToolIds = tools,
             autoCompactEnabled = prefs.getBoolean(KEY_AUTO_COMPACT_ENABLED, true),
             resourceLimitMode = resLimit,
+            visionEnabled = prefs.getBoolean(KEY_VISION_ENABLED, false),
             memoryFolderPath = savedMemoryPath,
             exportFolderPath = savedExportPath,
             archiveFolderPath = savedArchivePath
@@ -182,6 +184,10 @@ class AppSettingsRepository(context: Context) {
 
     fun saveResourceLimitMode(mode: ResourceLimitMode) {
         prefs.edit().putString(KEY_RESOURCE_LIMIT_MODE, mode.name).apply()
+    }
+
+    fun saveVisionEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_VISION_ENABLED, enabled).apply()
     }
 
     fun saveSelectedModelId(modelId: String) {
@@ -264,6 +270,7 @@ class AppSettingsRepository(context: Context) {
         private const val KEY_ENABLED_TOOLS = "enabled_tool_ids"
         private const val KEY_AUTO_COMPACT_ENABLED = "auto_compact_enabled"
         private const val KEY_RESOURCE_LIMIT_MODE = "resource_limit_mode"
+        private const val KEY_VISION_ENABLED = "vision_enabled"
         private const val KEY_MEMORY_FOLDER_PATH = "memory_folder_path"
         private const val KEY_EXPORT_FOLDER_PATH = "export_folder_path"
         private const val KEY_ARCHIVE_FOLDER_PATH = "archive_folder_path"
