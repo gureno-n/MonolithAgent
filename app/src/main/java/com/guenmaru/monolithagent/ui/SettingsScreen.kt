@@ -75,6 +75,7 @@ import androidx.compose.ui.unit.sp
 import com.guenmaru.monolithagent.data.AppThemeMode
 import com.guenmaru.monolithagent.data.LlmProvider
 import com.guenmaru.monolithagent.data.ToolCatalog
+import com.guenmaru.monolithagent.audio.IrodoriTtsEngine
 import com.guenmaru.monolithagent.data.TtsEngineMode
 import com.guenmaru.monolithagent.schedule.ScheduledTask
 import java.text.SimpleDateFormat
@@ -91,6 +92,7 @@ fun SettingsScreen(
     onToggleAutoCompact: (Boolean) -> Unit,
     onSelectTtsEngineMode: (TtsEngineMode) -> Unit,
     onSelectSpeakerId: (Int) -> Unit,
+    onSelectIrodoriVoice: (String) -> Unit,
     onChangeSpeechRate: (Float) -> Unit,
     onTestSpeakTts: () -> Unit,
     onSaveSystemPrompt: (String) -> Unit,
@@ -490,6 +492,21 @@ fun SettingsScreen(
                                     selected = state.ttsSpeakerId == sid,
                                     accent = colors.accentSecondary,
                                     onClick = { onSelectSpeakerId(sid) }
+                                )
+                            }
+                        }
+                    } else if (state.ttsEngineMode == TtsEngineMode.IRODORI) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            for ((voiceKey, label) in IrodoriTtsEngine.VOICE_OPTIONS) {
+                                ChoiceChipBox(
+                                    label = label,
+                                    selected = state.irodoriVoice == voiceKey,
+                                    accent = colors.accentSecondary,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = { onSelectIrodoriVoice(voiceKey) }
                                 )
                             }
                         }

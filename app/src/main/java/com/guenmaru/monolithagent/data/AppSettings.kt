@@ -5,7 +5,8 @@ import com.guenmaru.monolithagent.audio.SherpaVoiceEngine
 
 enum class TtsEngineMode(val label: String) {
     ANDROID("Android"),
-    KOKORO("Kokoro")
+    KOKORO("Kokoro"),
+    IRODORI("Irodori")
 }
 
 enum class AppThemeMode(val label: String) {
@@ -91,6 +92,7 @@ data class AppSettingsData(
     val maxContextTokens: Int = 8192,
     val ttsEngineMode: TtsEngineMode = TtsEngineMode.ANDROID,
     val ttsSpeakerId: Int = SherpaVoiceEngine.DEFAULT_JP_SPEAKER_ID,
+    val irodoriVoice: String = "a",
     val ttsSpeechRate: Float = 1.05f,
     val systemPrompt: String = AppSettingsRepository.DEFAULT_SYSTEM_PROMPT,
     val enabledToolIds: Set<String> = ToolCatalog.defaultEnabledIds,
@@ -166,6 +168,7 @@ class AppSettingsRepository(context: Context) {
             maxContextTokens = prefs.getInt(KEY_MAX_TOKENS, 8192),
             ttsEngineMode = mode,
             ttsSpeakerId = prefs.getInt(KEY_TTS_SPEAKER_ID, SherpaVoiceEngine.DEFAULT_JP_SPEAKER_ID),
+            irodoriVoice = prefs.getString(KEY_IRODORI_VOICE, "a")?.ifBlank { "a" } ?: "a",
             ttsSpeechRate = prefs.getFloat(KEY_TTS_SPEECH_RATE, 1.05f).coerceIn(0.6f, 1.8f),
             systemPrompt = prompt,
             enabledToolIds = tools,
@@ -217,6 +220,10 @@ class AppSettingsRepository(context: Context) {
         prefs.edit().putInt(KEY_TTS_SPEAKER_ID, sid).apply()
     }
 
+    fun saveIrodoriVoice(voice: String) {
+        prefs.edit().putString(KEY_IRODORI_VOICE, voice).apply()
+    }
+
     fun saveTtsSpeechRate(rate: Float) {
         prefs.edit().putFloat(KEY_TTS_SPEECH_RATE, rate.coerceIn(0.6f, 1.8f)).apply()
     }
@@ -265,6 +272,7 @@ class AppSettingsRepository(context: Context) {
         private const val KEY_MAX_TOKENS = "max_context_tokens"
         private const val KEY_TTS_ENGINE_MODE = "tts_engine_mode"
         private const val KEY_TTS_SPEAKER_ID = "tts_speaker_id"
+        private const val KEY_IRODORI_VOICE = "irodori_voice"
         private const val KEY_TTS_SPEECH_RATE = "tts_speech_rate"
         private const val KEY_SYSTEM_PROMPT = "system_prompt"
         private const val KEY_ENABLED_TOOLS = "enabled_tool_ids"

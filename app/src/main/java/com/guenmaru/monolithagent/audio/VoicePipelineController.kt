@@ -7,6 +7,7 @@ import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import com.guenmaru.monolithagent.data.TtsEngineMode
+import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -34,6 +35,8 @@ enum class VoiceState {
 class VoicePipelineController(
     private val voiceEngine: SherpaVoiceEngine,
     private val androidTts: AndroidTtsEngine,
+    private val irodoriTts: IrodoriTtsEngine,
+    private val irodoriModelFileProvider: () -> File?,
     private val scope: CoroutineScope,
     private val onStateChanged: (VoiceState) -> Unit,
     private val onBargeIn: () -> Unit,
@@ -57,6 +60,8 @@ class VoicePipelineController(
     var ttsEngineMode: TtsEngineMode = TtsEngineMode.ANDROID
     @Volatile
     var ttsSpeakerId: Int = SherpaVoiceEngine.DEFAULT_JP_SPEAKER_ID
+    @Volatile
+    var irodoriVoice: String = "a"
     @Volatile
     var ttsSpeed: Float = 1.05f
 
@@ -325,6 +330,18 @@ class VoicePipelineController(
     @OptIn(ExperimentalCoroutinesApi::class)
     private suspend fun runTtsPlaybackLoop(channel: Channel<Pair<Int, String>>) {
         var track: AudioTrack? = null
+        var trackSampleRate = 0
+        fun ensureTrack(rate: Int): AudioTrack {
+            val current = track
+            if (current != null && trackSampleRate == rate) return current
+            runCatching { current?.stop() }
+            runCatching { current?.release() }
+            return buildAudioTrack(rate).also {
+                track = it
+                trackSampleRate = rate
+                audioTrack = it
+            }
+        }
         try {
             for ((epoch, clause) in channel) {
                 if (!running.get() || epoch != activeGenerationEpoch.get()) continue
@@ -332,31 +349,57 @@ class VoicePipelineController(
                 speakingOrGenerating.set(true)
                 onStateChanged(VoiceState.SPEAKING)
 
-                val useAndroid = ttsEngineMode == TtsEngineMode.ANDROID || !voiceEngine.isTtsReady
                 var played = false
 
-                if (!useAndroid) {
-                    val generated = runCatching {
-                        voiceEngine.synthesize(clause, ttsSpeakerId, ttsSpeed)
-                    }.getOrNull()
-                    if (generated != null && generated.samples.isNotEmpty() && running.get() && epoch == activeGenerationEpoch.get()) {
-                        val activeTrack = track ?: buildAudioTrack(voiceEngine.ttsSampleRate).also {
-                            track = it
-                            audioTrack = it
+                when (ttsEngineMode) {
+                    TtsEngineMode.IRODORI -> {
+                        val modelFile = irodoriModelFileProvider()
+                        if (modelFile != null && modelFile.exists()) {
+                            played = irodoriTts.synthesizeStreaming(
+                                modelFile = modelFile,
+                                text = clause,
+                                voice = irodoriVoice,
+                                shouldContinue = { running.get() && epoch == activeGenerationEpoch.get() }
+                            ) { chunk, rate ->
+                                if (running.get() && epoch == activeGenerationEpoch.get()) {
+                                    val activeTrack = ensureTrack(rate)
+                                    if (activeTrack.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                                        activeTrack.play()
+                                    }
+                                    val chunkSize = (rate / 25).coerceAtLeast(512)
+                                    var offset = 0
+                                    while (offset < chunk.size && running.get() && epoch == activeGenerationEpoch.get()) {
+                                        val count = minOf(chunkSize, chunk.size - offset)
+                                        activeTrack.write(chunk, offset, count, AudioTrack.WRITE_BLOCKING)
+                                        offset += count
+                                    }
+                                }
+                            }
                         }
-                        if (activeTrack.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                            activeTrack.play()
-                        }
-                        val samples = normalizeLoudness(generated.samples)
-                        val chunkSize = (voiceEngine.ttsSampleRate / 25).coerceAtLeast(512)
-                        var offset = 0
-                        while (offset < samples.size && running.get() && epoch == activeGenerationEpoch.get()) {
-                            val count = minOf(chunkSize, samples.size - offset)
-                            activeTrack.write(samples, offset, count, AudioTrack.WRITE_BLOCKING)
-                            offset += count
-                        }
-                        played = true
                     }
+                    TtsEngineMode.KOKORO -> {
+                        if (voiceEngine.isTtsReady) {
+                            val generated = runCatching {
+                                voiceEngine.synthesize(clause, ttsSpeakerId, ttsSpeed)
+                            }.getOrNull()
+                            if (generated != null && generated.samples.isNotEmpty() && running.get() && epoch == activeGenerationEpoch.get()) {
+                                val activeTrack = ensureTrack(voiceEngine.ttsSampleRate)
+                                if (activeTrack.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                                    activeTrack.play()
+                                }
+                                val samples = normalizeLoudness(generated.samples)
+                                val chunkSize = (voiceEngine.ttsSampleRate / 25).coerceAtLeast(512)
+                                var offset = 0
+                                while (offset < samples.size && running.get() && epoch == activeGenerationEpoch.get()) {
+                                    val count = minOf(chunkSize, samples.size - offset)
+                                    activeTrack.write(samples, offset, count, AudioTrack.WRITE_BLOCKING)
+                                    offset += count
+                                }
+                                played = true
+                            }
+                        }
+                    }
+                    TtsEngineMode.ANDROID -> { /* handled by primary Android path below */ }
                 }
 
                 // Primary path for ANDROID mode, or automatic fallback when Kokoro produced empty audio

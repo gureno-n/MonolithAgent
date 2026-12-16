@@ -274,6 +274,7 @@ private fun MonolithScreenContent(
             onToggleAutoCompact = { viewModel.setAutoCompactEnabled(it) },
             onSelectTtsEngineMode = { viewModel.setTtsEngineMode(it) },
             onSelectSpeakerId = { viewModel.setTtsSpeakerId(it) },
+            onSelectIrodoriVoice = { viewModel.setIrodoriVoice(it) },
             onChangeSpeechRate = { viewModel.setTtsSpeechRate(it) },
             onTestSpeakTts = { viewModel.testSpeakTts() },
             onSaveSystemPrompt = { viewModel.saveSystemPrompt(it) },
@@ -413,15 +414,15 @@ private fun MonolithScreenContent(
                     )
                     StatusBadge("VAD", state.inventory?.isVadReady == true)
                     StatusBadge("STT", state.inventory?.isSttReady == true)
-                    val ttsLabel = if (state.ttsEngineMode == TtsEngineMode.ANDROID) {
-                        "TTS:ANDROID"
-                    } else {
-                        "TTS:KOKORO(#${state.ttsSpeakerId})"
+                    val ttsLabel = when (state.ttsEngineMode) {
+                        TtsEngineMode.ANDROID -> "TTS:ANDROID"
+                        TtsEngineMode.KOKORO -> "TTS:KOKORO(#${state.ttsSpeakerId})"
+                        TtsEngineMode.IRODORI -> "TTS:IRODORI"
                     }
-                    val ttsOk = if (state.ttsEngineMode == TtsEngineMode.ANDROID) {
-                        state.androidTtsReady
-                    } else {
-                        state.inventory?.isTtsReady == true
+                    val ttsOk = when (state.ttsEngineMode) {
+                        TtsEngineMode.ANDROID -> state.androidTtsReady
+                        TtsEngineMode.KOKORO -> state.inventory?.isTtsReady == true
+                        TtsEngineMode.IRODORI -> state.inventory?.isIrodoriReady == true
                     }
                     StatusBadge(
                         label = ttsLabel,
