@@ -1,7 +1,10 @@
 package com.guenmaru.monolithagent.ui
 
 import android.Manifest
+import android.content.pm.PackageManager
 import android.os.Build
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
 import android.os.Environment
 import java.io.File
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -95,8 +98,11 @@ fun SettingsScreen(
     onSelectIrodoriVoice: (String) -> Unit,
     onChangeSpeechRate: (Float) -> Unit,
     onTestSpeakTts: () -> Unit,
+    onCaptureIrodoriVoice: () -> Unit,
     onSaveSystemPrompt: (String) -> Unit,
     onSaveMemoryFolderPath: (String) -> Unit,
+    onSaveSkillsFolderPath: (String) -> Unit,
+    onSaveModelsFolderPath: (String) -> Unit,
     onSaveExportFolderPath: (String) -> Unit,
     onSaveArchiveFolderPath: (String) -> Unit,
     onResetSystemPrompt: () -> Unit,
@@ -114,6 +120,8 @@ fun SettingsScreen(
     val colors = LocalMonolithColors.current
     var promptDraft by remember(state.systemPrompt) { mutableStateOf(state.systemPrompt) }
     var memoryPathDraft by remember(state.memoryFolderPath) { mutableStateOf(state.memoryFolderPath) }
+    var skillsPathDraft by remember(state.skillsFolderPath) { mutableStateOf(state.skillsFolderPath) }
+    var modelsPathDraft by remember(state.modelsFolderPath) { mutableStateOf(state.modelsFolderPath) }
     var exportPathDraft by remember(state.exportFolderPath) { mutableStateOf(state.exportFolderPath) }
     var archivePathDraft by remember(state.archiveFolderPath) { mutableStateOf(state.archiveFolderPath) }
     var remoteUrlDraft by remember(state.remoteBaseUrl) { mutableStateOf(state.remoteBaseUrl) }
@@ -124,6 +132,15 @@ fun SettingsScreen(
     val promptTokens = remember(promptDraft) { ToolCatalog.estimateTextTokens(promptDraft) }
     val toolsTokens = remember(state.enabledToolIds) { ToolCatalog.estimateToolsTokens(state.enabledToolIds) }
 
+    val context = LocalContext.current
+    var hasTermuxPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, "com.termux.permission.RUN_COMMAND") == PackageManager.PERMISSION_GRANTED
+        )
+    }
+    val termuxPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted -> hasTermuxPermission = granted }
     val notifLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { _ -> }
@@ -418,6 +435,20 @@ fun SettingsScreen(
                     )
                     HorizontalDivider(color = colors.border.copy(alpha = 0.6f), thickness = 1.dp)
                     FolderPathSettingRow(
+                        label = "Skills",
+                        value = skillsPathDraft,
+                        onValueChange = { skillsPathDraft = it },
+                        onSave = { onSaveSkillsFolderPath(skillsPathDraft) }
+                    )
+                    HorizontalDivider(color = colors.border.copy(alpha = 0.6f), thickness = 1.dp)
+                    FolderPathSettingRow(
+                        label = "Models",
+                        value = modelsPathDraft,
+                        onValueChange = { modelsPathDraft = it },
+                        onSave = { onSaveModelsFolderPath(modelsPathDraft) }
+                    )
+                    HorizontalDivider(color = colors.border.copy(alpha = 0.6f), thickness = 1.dp)
+                    FolderPathSettingRow(
                         label = "共有ログ",
                         value = exportPathDraft,
                         onValueChange = { exportPathDraft = it },
@@ -497,33 +528,65 @@ fun SettingsScreen(
                         }
                     } else if (state.ttsEngineMode == TtsEngineMode.IRODORI) {
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            for ((voiceKey, label) in IrodoriTtsEngine.VOICE_OPTIONS) {
+                            for ((voiceKey, label) in state.irodoriVoiceOptions) {
                                 ChoiceChipBox(
                                     label = label,
                                     selected = state.irodoriVoice == voiceKey,
                                     accent = colors.accentSecondary,
-                                    modifier = Modifier.weight(1f),
                                     onClick = { onSelectIrodoriVoice(voiceKey) }
                                 )
                             }
                         }
                     }
 
-                    Button(
-                        onClick = onTestSpeakTts,
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = colors.voiceBarBg,
-                            contentColor = colors.accentSecondary
-                        ),
-                        shape = RoundedCornerShape(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("テスト", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Button(
+                            onClick = onTestSpeakTts,
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.voiceBarBg,
+                                contentColor = colors.accentSecondary
+                            ),
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("テスト", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                        if (state.ttsEngineMode == TtsEngineMode.IRODORI && state.irodoriVoice == "none") {
+                            OutlinedButton(
+                                enabled = !state.isCapturingIrodoriVoice,
+                                onClick = onCaptureIrodoriVoice,
+                                shape = RoundedCornerShape(8.dp)
+                            ) {
+                                if (state.isCapturingIrodoriVoice) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(14.dp),
+                                        strokeWidth = 2.dp,
+                                        color = colors.accentSecondary
+                                    )
+                                } else {
+                                    Text("固定", color = colors.accentSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
+                    }
+                    if (state.statusBanner.isNotBlank()) {
+                        Text(
+                            text = state.statusBanner,
+                            color = colors.textSecondary,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 2
+                        )
                     }
                 }
 
@@ -691,11 +754,20 @@ fun SettingsScreen(
                         }
                     } else {
                         Text(
-                            text = "STORAGE: OK",
-                            color = colors.accentSecondary,
+                            text = "STORAGE: OK   TERMUX: ${if (hasTermuxPermission) "OK" else "OFF"}",
+                            color = if (hasTermuxPermission) colors.accentSecondary else colors.accentWarn,
                             fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace
                         )
+                    }
+                    if (!hasTermuxPermission) {
+                        OutlinedButton(
+                            onClick = { termuxPermLauncher.launch("com.termux.permission.RUN_COMMAND") },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Text("Termux権限", color = colors.accentPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
                     }
                 }
             }

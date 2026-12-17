@@ -100,6 +100,8 @@ data class AppSettingsData(
     val resourceLimitMode: ResourceLimitMode = ResourceLimitMode.AUTO,
     val visionEnabled: Boolean = false,
     val memoryFolderPath: String = AppSettingsRepository.DEFAULT_MEMORY_FOLDER_PATH,
+    val skillsFolderPath: String = AppSettingsRepository.DEFAULT_SKILLS_FOLDER_PATH,
+    val modelsFolderPath: String = AppSettingsRepository.DEFAULT_MODELS_FOLDER_PATH,
     val exportFolderPath: String = AppSettingsRepository.DEFAULT_EXPORT_FOLDER_PATH,
     val archiveFolderPath: String = AppSettingsRepository.DEFAULT_ARCHIVE_FOLDER_PATH
 )
@@ -136,6 +138,10 @@ class AppSettingsRepository(context: Context) {
 
         val savedMemoryPath = prefs.getString(KEY_MEMORY_FOLDER_PATH, DEFAULT_MEMORY_FOLDER_PATH)
             ?.trim().orEmpty().ifBlank { DEFAULT_MEMORY_FOLDER_PATH }
+        val savedSkillsPath = prefs.getString(KEY_SKILLS_FOLDER_PATH, DEFAULT_SKILLS_FOLDER_PATH)
+            ?.trim().orEmpty().ifBlank { DEFAULT_SKILLS_FOLDER_PATH }
+        val savedModelsPath = prefs.getString(KEY_MODELS_FOLDER_PATH, DEFAULT_MODELS_FOLDER_PATH)
+            ?.trim().orEmpty().ifBlank { DEFAULT_MODELS_FOLDER_PATH }
         val savedExportPath = prefs.getString(KEY_EXPORT_FOLDER_PATH, DEFAULT_EXPORT_FOLDER_PATH)
             ?.trim().orEmpty().ifBlank { DEFAULT_EXPORT_FOLDER_PATH }
         val savedArchivePath = prefs.getString(KEY_ARCHIVE_FOLDER_PATH, DEFAULT_ARCHIVE_FOLDER_PATH)
@@ -176,6 +182,8 @@ class AppSettingsRepository(context: Context) {
             resourceLimitMode = resLimit,
             visionEnabled = prefs.getBoolean(KEY_VISION_ENABLED, false),
             memoryFolderPath = savedMemoryPath,
+            skillsFolderPath = savedSkillsPath,
+            modelsFolderPath = savedModelsPath,
             exportFolderPath = savedExportPath,
             archiveFolderPath = savedArchivePath
         )
@@ -246,6 +254,20 @@ class AppSettingsRepository(context: Context) {
         prefs.edit().putString(KEY_MEMORY_FOLDER_PATH, clean).apply()
     }
 
+    fun saveSkillsFolderPath(path: String) {
+        val clean = path.trim().ifBlank { DEFAULT_SKILLS_FOLDER_PATH }
+        prefs.edit().putString(KEY_SKILLS_FOLDER_PATH, clean).apply()
+    }
+
+    fun loadModelsFolderPath(): String =
+        prefs.getString(KEY_MODELS_FOLDER_PATH, DEFAULT_MODELS_FOLDER_PATH)
+            ?.trim().orEmpty().ifBlank { DEFAULT_MODELS_FOLDER_PATH }
+
+    fun saveModelsFolderPath(path: String) {
+        val clean = path.trim().ifBlank { DEFAULT_MODELS_FOLDER_PATH }
+        prefs.edit().putString(KEY_MODELS_FOLDER_PATH, clean).apply()
+    }
+
     fun saveExportFolderPath(path: String) {
         val clean = path.trim().ifBlank { DEFAULT_EXPORT_FOLDER_PATH }
         prefs.edit().putString(KEY_EXPORT_FOLDER_PATH, clean).apply()
@@ -280,6 +302,8 @@ class AppSettingsRepository(context: Context) {
         private const val KEY_RESOURCE_LIMIT_MODE = "resource_limit_mode"
         private const val KEY_VISION_ENABLED = "vision_enabled"
         private const val KEY_MEMORY_FOLDER_PATH = "memory_folder_path"
+        private const val KEY_SKILLS_FOLDER_PATH = "skills_folder_path"
+        private const val KEY_MODELS_FOLDER_PATH = "models_folder_path"
         private const val KEY_EXPORT_FOLDER_PATH = "export_folder_path"
         private const val KEY_ARCHIVE_FOLDER_PATH = "archive_folder_path"
         private const val KEY_DRAFT_TEXT = "draft_text"
@@ -288,6 +312,8 @@ class AppSettingsRepository(context: Context) {
         const val LOCAL_DEFAULT_MODEL_ID = "local:default"
         const val DEFAULT_REMOTE_URL = "http://192.168.1.10:11434"
         const val DEFAULT_MEMORY_FOLDER_PATH = "Documents/MonolithMemory"
+        const val DEFAULT_SKILLS_FOLDER_PATH = "Documents/Context/assets/skills"
+        const val DEFAULT_MODELS_FOLDER_PATH = "Documents/MonolithModels"
         const val DEFAULT_EXPORT_FOLDER_PATH = "Documents/MonolithLogs"
         const val DEFAULT_ARCHIVE_FOLDER_PATH = "Documents/MonolithArchive"
 

@@ -1,8 +1,10 @@
 package com.guenmaru.monolithagent.audio
 
 import android.content.Context
+import android.os.Environment
 import android.util.Base64
 import android.util.Log
+import com.guenmaru.monolithagent.model.ModelPaths
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.BufferedWriter
@@ -12,12 +14,14 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.io.RandomAccessFile
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * On-device Japanese TTS engine backed by irodori-cpu (ARM64 NEON/SDOT build from afjk/irodori-android).
  * Runs the native `libirodori.so` worker executable over JSON-lines stdin/stdout and streams 16-bit PCM chunks.
+ * Supports bundled presets (a/b/c), random (none), and custom *.voice.gguf files under MonolithModels/tts/irodori/.
  */
 class IrodoriTtsEngine(private val context: Context) {
 
@@ -30,7 +34,7 @@ class IrodoriTtsEngine(private val context: Context) {
             "c" to "preset-73.voice.gguf"
         )
         val VOICE_OPTIONS: List<Pair<String, String>> = listOf(
-            "none" to "標準",
+            "none" to "ランダム",
             "a" to "声A",
             "b" to "声B",
             "c" to "声C"
@@ -43,11 +47,16 @@ class IrodoriTtsEngine(private val context: Context) {
     @Volatile
     private var worker: Process? = null
     private var activeModelPath: String? = null
+    private var activeVoiceSignature: String? = null
     private var responses: BufferedReader? = null
     private var requests: BufferedWriter? = null
 
     @Volatile
     var sampleRate: Int = 44100
+        private set
+
+    @Volatile
+    var lastError: String? = null
         private set
 
     val isRunning: Boolean
@@ -68,11 +77,59 @@ class IrodoriTtsEngine(private val context: Context) {
         }
     }
 
+    /**
+     * Discovers custom *.voice.gguf files placed in:
+     * 1. /storage/emulated/0/Documents/MonolithModels/tts/irodori/
+     * 2. /storage/emulated/0/Documents/MonolithModels/
+     * 3. <filesDir>/irodori_custom_voices/
+     * Returns triples of (voiceKey, displayLabel, file).
+     */
+    fun discoverCustomVoices(): List<Triple<String, String, File>> {
+        val dirs = buildList {
+            ModelPaths.getExternalModelsRoot(context)?.let { ext ->
+                add(File(ext, "tts/irodori"))
+                add(ext)
+            }
+            add(File(context.filesDir, "irodori_custom_voices"))
+        }
+        val seenKeys = linkedSetOf<String>()
+        val result = mutableListOf<Triple<String, String, File>>()
+        for (dir in dirs) {
+            if (!dir.exists() || !dir.isDirectory) continue
+            dir.listFiles()
+                ?.filter { it.isFile && it.name.endsWith(".voice.gguf", ignoreCase = true) && it.length() > 0L }
+                ?.sortedBy { it.name.lowercase() }
+                ?.forEach { file ->
+                    val stem = file.name.removeSuffix(".voice.gguf").removeSuffix(".VOICE.GGUF")
+                    val safeKey = "u_" + stem.replace(Regex("[^A-Za-z0-9_-]"), "_").take(32)
+                    if (seenKeys.add(safeKey)) {
+                        val label = stem.removePrefix("voice_").take(12).ifBlank { safeKey }
+                        result.add(Triple(safeKey, label, file))
+                    }
+                }
+        }
+        return result
+    }
+
+    fun listVoiceOptions(): List<Pair<String, String>> {
+        val custom = discoverCustomVoices().map { (key, label, _) -> key to label }
+        return VOICE_OPTIONS + custom
+    }
+
+    private fun resolveAllVoiceFiles(): List<Pair<String, File>> {
+        val presets = extractVoicePresets()
+        val custom = discoverCustomVoices().map { (key, _, file) -> key to file }
+        return presets + custom
+    }
+
     private fun ensureConnectedLocked(modelFile: File) {
         if (!modelFile.exists() || !modelFile.isFile) {
             throw IOException("Irodori GGUF model not found: ${modelFile.absolutePath}")
         }
-        if (worker?.isAlive == true && activeModelPath == modelFile.absolutePath) {
+        val voiceFiles = resolveAllVoiceFiles()
+        val voiceSig = voiceFiles.joinToString("|") { "${it.first}=${it.second.absolutePath}:${it.second.lastModified()}" }
+
+        if (worker?.isAlive == true && activeModelPath == modelFile.absolutePath && activeVoiceSignature == voiceSig) {
             return
         }
         destroyWorkerLocked()
@@ -82,7 +139,6 @@ class IrodoriTtsEngine(private val context: Context) {
             throw IOException("libirodori.so not found in nativeLibraryDir")
         }
 
-        val voiceFiles = extractVoicePresets()
         val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
         val cmd = buildList {
             add(binary.absolutePath)
@@ -104,6 +160,7 @@ class IrodoriTtsEngine(private val context: Context) {
             .start()
         worker = process
         activeModelPath = modelFile.absolutePath
+        activeVoiceSignature = voiceSig
         responses = BufferedReader(InputStreamReader(process.inputStream, StandardCharsets.UTF_8))
         requests = BufferedWriter(OutputStreamWriter(process.outputStream, StandardCharsets.UTF_8))
 
@@ -114,7 +171,7 @@ class IrodoriTtsEngine(private val context: Context) {
             throw IOException(err)
         }
         sampleRate = ready.optJSONObject("model")?.optInt("sample_rate", 44100) ?: 44100
-        Log.i(TAG, "Irodori worker ready (sampleRate=$sampleRate, model=${modelFile.name})")
+        Log.i(TAG, "Irodori worker ready (sampleRate=$sampleRate, voices=${voiceFiles.size}, model=${modelFile.name})")
     }
 
     private fun readResponseLocked(): JSONObject {
@@ -130,12 +187,88 @@ class IrodoriTtsEngine(private val context: Context) {
         responses = null
         worker = null
         activeModelPath = null
+        activeVoiceSignature = null
+    }
+
+    /**
+     * Converts a synthesized FloatArray PCM clip into a reusable .voice.gguf file
+     * using `libirodori.so voice --model <model> <wav> <out.voice.gguf>`.
+     * Returns Pair(voiceKey, displayLabel) on success, or null on failure (details in lastError).
+     */
+    fun createVoiceFromPcm(
+        modelFile: File,
+        samples: FloatArray,
+        sampleRateHz: Int,
+        voiceName: String
+    ): Pair<String, String>? {
+        if (samples.isEmpty() || !modelFile.exists()) {
+            lastError = "音声またはモデルがありません"
+            return null
+        }
+        synchronized(workerLock) {
+            lastError = null
+            // Release worker first to keep peak RAM low during codec encoding
+            destroyWorkerLocked()
+            val binary = File(context.applicationInfo.nativeLibraryDir, "libirodori.so")
+            if (!binary.exists()) {
+                lastError = "libirodori.so not found"
+                return null
+            }
+
+            val wavFile = File(context.cacheDir, "irodori_capture.wav")
+            val outDir = runCatching {
+                val ext = ModelPaths.getExternalModelsRoot(context)
+                if (ext != null && Environment.isExternalStorageManager()) {
+                    File(ext, "tts/irodori").apply { mkdirs() }
+                } else {
+                    File(context.filesDir, "irodori_custom_voices").apply { mkdirs() }
+                }
+            }.getOrElse {
+                File(context.filesDir, "irodori_custom_voices").apply { mkdirs() }
+            }
+
+            val cleanStem = voiceName.replace(Regex("[^A-Za-z0-9_-]"), "_").ifBlank { "custom" }
+            val outFile = File(outDir, "$cleanStem.voice.gguf")
+            val logFile = File(context.cacheDir, "irodori_voice_create.log")
+
+            return try {
+                writeMono16BitWav(wavFile, samples, sampleRateHz)
+                val proc = ProcessBuilder(
+                    binary.absolutePath,
+                    "voice",
+                    "--model", modelFile.absolutePath,
+                    wavFile.absolutePath,
+                    outFile.absolutePath
+                )
+                    .redirectErrorStream(true)
+                    .redirectOutput(logFile)
+                    .start()
+                val exitCode = proc.waitFor()
+                wavFile.delete()
+                if (exitCode != 0 || !outFile.exists() || outFile.length() == 0L) {
+                    val errText = runCatching { logFile.readText().trim().lines().lastOrNull() }.getOrNull()
+                    lastError = errText?.take(80) ?: "exit=$exitCode"
+                    runCatching { outFile.delete() }
+                    null
+                } else {
+                    val key = "u_" + cleanStem.take(32)
+                    val label = cleanStem.removePrefix("voice_").take(12).ifBlank { key }
+                    key to label
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to create voice.gguf", e)
+                lastError = e.message?.take(80) ?: e.javaClass.simpleName
+                runCatching { wavFile.delete() }
+                null
+            }
+        }
     }
 
     fun synthesizeStreaming(
         modelFile: File,
         text: String,
         voice: String = "a",
+        speed: Float = 1.0f,
         seed: Int = 1,
         shouldContinue: () -> Boolean = { true },
         onChunk: (FloatArray, Int) -> Unit
@@ -144,15 +277,25 @@ class IrodoriTtsEngine(private val context: Context) {
         if (cleaned.isEmpty()) return false
 
         synchronized(workerLock) {
+            lastError = null
             try {
                 ensureConnectedLocked(modelFile)
                 val id = requestCounter.incrementAndGet().toString()
-                val safeVoice = if (voice in setOf("none", "a", "b", "c")) voice else "none"
+                val validKeys = buildSet {
+                    add("none")
+                    add("a")
+                    add("b")
+                    add("c")
+                    discoverCustomVoices().forEach { add(it.first) }
+                }
+                val safeVoice = if (voice in validKeys) voice else "a"
+                val safeSpeed = speed.coerceIn(0.7f, 1.5f).toDouble()
                 val req = JSONObject()
                     .put("type", "synthesize")
                     .put("id", id)
                     .put("text", cleaned)
                     .put("voice", safeVoice)
+                    .put("speed", safeSpeed)
                     .put("seed", seed)
 
                 val out = requests ?: throw IOException("Worker stdin unavailable")
@@ -163,7 +306,6 @@ class IrodoriTtsEngine(private val context: Context) {
                 var producedAny = false
                 while (true) {
                     if (!shouldContinue()) {
-                        // Interrupt active synthesis cleanly so no stale frames remain in stdout
                         destroyWorkerLocked()
                         return producedAny
                     }
@@ -194,6 +336,7 @@ class IrodoriTtsEngine(private val context: Context) {
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Irodori synthesis failed", e)
+                lastError = e.message?.take(80) ?: e.javaClass.simpleName
                 destroyWorkerLocked()
                 return false
             }
@@ -204,11 +347,12 @@ class IrodoriTtsEngine(private val context: Context) {
         modelFile: File,
         text: String,
         voice: String = "a",
+        speed: Float = 1.0f,
         seed: Int = 1
     ): Pair<FloatArray, Int>? {
         val chunks = mutableListOf<FloatArray>()
         var total = 0
-        val ok = synthesizeStreaming(modelFile, text, voice, seed) { chunk, _ ->
+        val ok = synthesizeStreaming(modelFile, text, voice, speed, seed) { chunk, _ ->
             chunks.add(chunk)
             total += chunk.size
         }
@@ -225,6 +369,34 @@ class IrodoriTtsEngine(private val context: Context) {
     fun release() {
         synchronized(workerLock) {
             destroyWorkerLocked()
+        }
+    }
+
+    private fun writeMono16BitWav(outFile: File, samples: FloatArray, rate: Int) {
+        val dataBytes = samples.size * 2
+        val pcmBytes = ByteArray(dataBytes)
+        var bi = 0
+        for (s in samples) {
+            val clamped = (s.coerceIn(-1f, 1f) * 32767f).toInt()
+            pcmBytes[bi] = (clamped and 0xFF).toByte()
+            pcmBytes[bi + 1] = ((clamped shr 8) and 0xFF).toByte()
+            bi += 2
+        }
+        RandomAccessFile(outFile, "rw").use { raf ->
+            raf.setLength(0)
+            raf.writeBytes("RIFF")
+            raf.writeInt(Integer.reverseBytes(dataBytes + 36))
+            raf.writeBytes("WAVEfmt ")
+            raf.writeInt(Integer.reverseBytes(16))
+            raf.writeShort(java.lang.Short.reverseBytes(1.toShort()).toInt())
+            raf.writeShort(java.lang.Short.reverseBytes(1.toShort()).toInt())
+            raf.writeInt(Integer.reverseBytes(rate))
+            raf.writeInt(Integer.reverseBytes(rate * 2))
+            raf.writeShort(java.lang.Short.reverseBytes(2.toShort()).toInt())
+            raf.writeShort(java.lang.Short.reverseBytes(16.toShort()).toInt())
+            raf.writeBytes("data")
+            raf.writeInt(Integer.reverseBytes(dataBytes))
+            raf.write(pcmBytes)
         }
     }
 

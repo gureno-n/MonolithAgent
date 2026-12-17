@@ -178,11 +178,10 @@ class ShellTool(private val core: MonolithToolCore) : ToolSet {
 }
 
 class TermuxTool(private val core: MonolithToolCore) : ToolSet {
-    @Tool(description = "Run a command inside Termux and wait for stdout, stderr, and exitCode (requires Termux allow-external-apps=true). You may pass either an executable path + argumentsCsv, or a shell command string directly in commandPath with empty argumentsCsv.")
+    @Tool(description = "Run a bash command inside Termux and return stdout, stderr, and exitCode (requires Termux permission and allow-external-apps=true). Pass the full bash command string in commandPath, e.g. '~/bin/gh-ops.sh apply-latest'.")
     fun runTermuxCommand(
-        @ToolParam(description = "Termux executable path (e.g. /data/data/com.termux/files/usr/bin/python) OR a bash command string (e.g. 'python3 --version').") commandPath: String,
-        @ToolParam(description = "Optional comma-separated arguments (leave empty when passing a full bash command in commandPath).") argumentsCsv: String = ""
-    ): Map<String, Any> = core.runTermuxCommand(commandPath, argumentsCsv)
+        @ToolParam(description = "Full bash command string to execute in Termux (e.g. '~/bin/gh-ops.sh apply-latest' or 'git status').") commandPath: String
+    ): Map<String, Any> = core.runTermuxCommand(commandPath, "")
 }
 
 /**
@@ -955,9 +954,14 @@ class MonolithToolCore(
                 putExtra("com.termux.RUN_COMMAND_BACKGROUND", true)
                 putExtra("com.termux.RUN_COMMAND_PENDING_INTENT", pendingIntent)
             }
-            appContext.startService(intent)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                runCatching { ContextCompat.startForegroundService(appContext, intent) }
+                    .onFailure { appContext.startService(intent) }
+            } else {
+                appContext.startService(intent)
+            }
 
-            val completed = latch.await(25, TimeUnit.SECONDS)
+            val completed = latch.await(45, TimeUnit.SECONDS)
             if (completed) {
                 val res = resultRef.get() ?: mapOf("status" to "ok")
                 onToolLog("runTermux(${rawPath.take(32)}) -> ${res["status"]} (exit=${res["exitCode"] ?: "-"})")

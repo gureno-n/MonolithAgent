@@ -19,6 +19,7 @@ import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.ai.edge.litertlm.tool
 import com.guenmaru.monolithagent.data.AppSettingsRepository
+import com.guenmaru.monolithagent.data.SkillIndexScanner
 import com.guenmaru.monolithagent.data.ToolCatalog
 import com.guenmaru.monolithagent.model.ChatMessage
 import com.guenmaru.monolithagent.model.InteractionMode
@@ -56,9 +57,13 @@ class LiteRtLmEngineManager(
     private var activeBackendName: String = "NONE"
     private var activeVisionEnabled: Boolean = false
     private var activeMaxTokens: Int = 8192
+    @Volatile
+    private var activeThinkingEnabled: Boolean = true
+    private var activeHistorySnapshot: List<ChatMessage> = emptyList()
     private var activeSystemPrompt: String = AppSettingsRepository.DEFAULT_SYSTEM_PROMPT
     private var activeEnabledToolIds: Set<String> = ToolCatalog.defaultEnabledIds
     private var activeMemoryFolderPath: String = AppSettingsRepository.DEFAULT_MEMORY_FOLDER_PATH
+    private var activeSkillsFolderPath: String = AppSettingsRepository.DEFAULT_SKILLS_FOLDER_PATH
     private var activeCompactedSummary: String = ""
     private val gson = Gson()
     private val cancelRequested = AtomicBoolean(false)
@@ -85,6 +90,7 @@ class LiteRtLmEngineManager(
         systemPrompt: String = AppSettingsRepository.DEFAULT_SYSTEM_PROMPT,
         enabledToolIds: Set<String> = ToolCatalog.defaultEnabledIds,
         memoryFolderPath: String = AppSettingsRepository.DEFAULT_MEMORY_FOLDER_PATH,
+        skillsFolderPath: String = AppSettingsRepository.DEFAULT_SKILLS_FOLDER_PATH,
         initialHistory: List<ChatMessage> = emptyList(),
         compactedSummary: String = ""
     ): Result<String> = withContext(dispatcher) {
@@ -153,6 +159,7 @@ class LiteRtLmEngineManager(
             activeSystemPrompt = systemPrompt.ifBlank { AppSettingsRepository.DEFAULT_SYSTEM_PROMPT }
             activeEnabledToolIds = enabledToolIds
             activeMemoryFolderPath = memoryFolderPath.trim().ifBlank { AppSettingsRepository.DEFAULT_MEMORY_FOLDER_PATH }
+            activeSkillsFolderPath = skillsFolderPath.trim().ifBlank { AppSettingsRepository.DEFAULT_SKILLS_FOLDER_PATH }
             activeCompactedSummary = compactedSummary
             conversation = createUnifiedConversation(readyEngine, initialHistory, compactedSummary)
             chosenLabel
@@ -162,8 +169,11 @@ class LiteRtLmEngineManager(
     private fun createUnifiedConversation(
         readyEngine: Engine,
         history: List<ChatMessage> = emptyList(),
-        compactedSummary: String = ""
+        compactedSummary: String = "",
+        enableThinking: Boolean = true
     ): Conversation {
+        activeThinkingEnabled = enableThinking
+        activeHistorySnapshot = history
         val enabledToolSets = MonolithToolRegistry.buildEnabledTools(
             appContext = appContext,
             enabledToolIds = activeEnabledToolIds,
@@ -173,14 +183,18 @@ class LiteRtLmEngineManager(
         val nowStr = SimpleDateFormat("yyyy-MM-dd (E) HH:mm", Locale.JAPAN).format(Date())
         val basePrompt = activeSystemPrompt.ifBlank { AppSettingsRepository.DEFAULT_SYSTEM_PROMPT }
         val memPathFull = if (activeMemoryFolderPath.startsWith("/")) activeMemoryFolderPath else "/storage/emulated/0/$activeMemoryFolderPath"
-        val qualityDirectives = """
+        val qualityDirectives = if (enableThinking) """
             【ローカル推論・精度優先ルール】
             - 最新情報・端末ファイル・数値集計が必要な依頼は推測せず、必ず先にツールで事実を確認すること。
             - 複雑な依頼は Thinking 内で「手順→根拠確認→結論」を整理してから、簡潔かつ正確な日本語で答えること。
             - ツールが空結果やエラーを返したら、パス・表記ゆれ・権限・検索語を見直して別手法で再確認すること。
             - /storage/emulated/0 を find 等で探索する際は 2>/dev/null を付けるか Android/data・Android/obb を除外し、長文出力は wc -l や head で絞ること。
+        """.trimIndent() else """
+            【リアルタイム音声会話モード】
+            - 思考出力は行わず、自然な日本語の口語で1〜3文以内に即答すること。
         """.trimIndent()
-        val runtimeContext = "$basePrompt\n\n$qualityDirectives\n\n現在日時: $nowStr JST（最新情報の検索時はこの年・日付を基準にすること）\n共有メモリフォルダ: $memPathFull（記憶・STATUS.md・進捗の参照や編集はこのフォルダを基準に行うこと）"
+        val skillsBlock = if (enableThinking) SkillIndexScanner.buildPromptSection(activeSkillsFolderPath, activeMemoryFolderPath) else ""
+        val runtimeContext = "$basePrompt\n\n$qualityDirectives\n\n現在日時: $nowStr JST（最新情報の検索時はこの年・日付を基準にすること）\n共有メモリフォルダ: $memPathFull（記憶・STATUS.md・進捗の参照や編集はこのフォルダを基準に行うこと）$skillsBlock"
         val summaryBlock = if (compactedSummary.isNotBlank()) {
             "\n\n【これまでの会話の圧縮要約】\n${compactedSummary.trim()}"
         } else ""
@@ -195,10 +209,14 @@ class LiteRtLmEngineManager(
                 samplerConfig = SamplerConfig(topK = 64, topP = 0.95, temperature = 1.0),
                 automaticToolCalling = false,
                 prefillPrefaceOnInit = true,
-                thinkingConfig = ThinkingConfig(
-                    enableThinking = true,
-                    thinkingTokenBudget = thinkingBudgetForContext(activeMaxTokens)
-                )
+                thinkingConfig = if (enableThinking) {
+                    ThinkingConfig(
+                        enableThinking = true,
+                        thinkingTokenBudget = thinkingBudgetForContext(activeMaxTokens)
+                    )
+                } else {
+                    ThinkingConfig(enableThinking = false, thinkingTokenBudget = 0)
+                }
             )
         )
     }
@@ -252,7 +270,9 @@ class LiteRtLmEngineManager(
         systemPrompt: String? = null,
         enabledToolIds: Set<String>? = null,
         memoryFolderPath: String? = null,
-        compactedSummary: String = ""
+        skillsFolderPath: String? = null,
+        compactedSummary: String = "",
+        enableThinking: Boolean = true
     ): Result<Unit> = withContext(dispatcher) {
         runCatching {
             val eng = engine ?: throw IllegalStateException("Engine not initialized")
@@ -265,11 +285,14 @@ class LiteRtLmEngineManager(
             if (memoryFolderPath != null) {
                 activeMemoryFolderPath = memoryFolderPath.trim().ifBlank { AppSettingsRepository.DEFAULT_MEMORY_FOLDER_PATH }
             }
+            if (skillsFolderPath != null) {
+                activeSkillsFolderPath = skillsFolderPath.trim().ifBlank { AppSettingsRepository.DEFAULT_SKILLS_FOLDER_PATH }
+            }
             conversation?.let { conv ->
                 runCatching { conv.close() }
             }
             activeCompactedSummary = compactedSummary
-            conversation = createUnifiedConversation(eng, history, compactedSummary)
+            conversation = createUnifiedConversation(eng, history, compactedSummary, enableThinking)
         }
     }
 
@@ -378,6 +401,7 @@ class LiteRtLmEngineManager(
         mode: InteractionMode,
         imageFilePath: String? = null,
         autoCompactEnabled: Boolean = true,
+        historyForModeSwitch: List<ChatMessage>? = null,
         onStatusChanged: (String) -> Unit = {},
         onThoughtDelta: (String) -> Unit,
         onTextDelta: (String) -> Unit
@@ -385,6 +409,16 @@ class LiteRtLmEngineManager(
         cancelRequested.set(false)
         runCatching {
             val eng = engine ?: throw IllegalStateException("LLM engine is not initialized")
+            val wantThinking = mode != InteractionMode.VOICE
+            if (conversation == null || activeThinkingEnabled != wantThinking) {
+                runCatching { conversation?.close() }
+                conversation = createUnifiedConversation(
+                    readyEngine = eng,
+                    history = historyForModeSwitch ?: activeHistorySnapshot,
+                    compactedSummary = activeCompactedSummary,
+                    enableThinking = wantThinking
+                )
+            }
             var activeConv = conversation ?: throw IllegalStateException("LLM is not initialized")
 
             val prompt = when (mode) {
@@ -406,7 +440,7 @@ class LiteRtLmEngineManager(
                     enableThinking = true,
                     thinkingTokenBudget = effectiveThinkBudget
                 )
-                InteractionMode.VOICE -> ThinkingConfig(enableThinking = false)
+                InteractionMode.VOICE -> ThinkingConfig(enableThinking = false, thinkingTokenBudget = 0)
             }
 
             val toolChoice: ToolChoice = when {
@@ -448,7 +482,7 @@ class LiteRtLmEngineManager(
                 val roundResult = runCatching {
                     activeConv.sendMessageAsync(
                         nextMessage,
-                        emptyMap(),
+                        if (wantThinking) emptyMap() else mapOf("enable_thinking" to false),
                         null,
                         null,
                         null,
@@ -469,7 +503,7 @@ class LiteRtLmEngineManager(
                                 }
                             }
                             val thoughtChunk = msg.channels["thought"].orEmpty()
-                            if (thoughtChunk.isNotEmpty()) {
+                            if (wantThinking && thoughtChunk.isNotEmpty()) {
                                 onThoughtDelta(thoughtChunk)
                                 thoughtTail.append(thoughtChunk)
                                 if (thoughtTail.length > 260) thoughtTail.delete(0, thoughtTail.length - 200)
@@ -541,6 +575,7 @@ class LiteRtLmEngineManager(
                     val resultEl: JsonElement = runCatching {
                         activeConv.toolManager.execute(tc.name, argsObj)
                     }.getOrElse { err ->
+                        onToolLog("⚠ ${tc.name} -> ERR: ${err.message ?: err.javaClass.simpleName}")
                         gson.toJsonTree(mapOf("status" to "error", "message" to (err.message ?: "tool failed")))
                     }
                     rawResults += tc.name to resultEl
@@ -686,8 +721,8 @@ class LiteRtLmEngineManager(
                 }
             }
             "webSearch" -> {
-                if (!argsObj.has("max_results") && !argsObj.has("maxResults")) {
-                    argsObj.addProperty("max_results", 5)
+                if (!argsObj.has("maxResults") && !argsObj.has("max_results")) {
+                    argsObj.addProperty("maxResults", 5)
                 }
             }
             "writeTextFile" -> {
@@ -701,8 +736,8 @@ class LiteRtLmEngineManager(
                 }
             }
             "runTermuxCommand" -> {
-                if (!argsObj.has("arguments_csv") && !argsObj.has("argumentsCsv")) {
-                    argsObj.addProperty("arguments_csv", "")
+                if (!argsObj.has("commandPath") && argsObj.has("command")) {
+                    argsObj.addProperty("commandPath", argsObj.get("command").asString)
                 }
             }
         }

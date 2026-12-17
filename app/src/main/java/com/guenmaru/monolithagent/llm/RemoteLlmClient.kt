@@ -3,6 +3,7 @@ package com.guenmaru.monolithagent.llm
 import android.content.Context
 import android.util.Base64
 import com.guenmaru.monolithagent.data.AppSettingsRepository
+import com.guenmaru.monolithagent.data.SkillIndexScanner
 import com.guenmaru.monolithagent.data.ToolCatalog
 import com.guenmaru.monolithagent.model.ChatMessage
 import com.guenmaru.monolithagent.model.InteractionMode
@@ -109,6 +110,7 @@ class RemoteLlmClient(
         modelName: String,
         systemPrompt: String,
         memoryFolderPath: String,
+        skillsFolderPath: String = AppSettingsRepository.DEFAULT_SKILLS_FOLDER_PATH,
         compactedSummary: String,
         history: List<ChatMessage>,
         userText: String,
@@ -133,14 +135,19 @@ class RemoteLlmClient(
                 append(systemPrompt.ifBlank { AppSettingsRepository.DEFAULT_SYSTEM_PROMPT })
                 append("\n\n現在日時: $nowStr JST（最新情報の検索時はこの年・日付を基準にすること）")
                 append("\n共有メモリフォルダ: $memFull（記憶・STATUS.md・進捗の参照や編集はこのフォルダを基準に行うこと）")
+                if (mode != InteractionMode.VOICE) {
+                    val skillsBlock = SkillIndexScanner.buildPromptSection(skillsFolderPath, memoryFolderPath)
+                    if (skillsBlock.isNotEmpty()) append(skillsBlock)
+                }
                 if (compactedSummary.isNotBlank()) {
                     append("\n\n【これまでの会話の圧縮要約】\n")
                     append(compactedSummary.trim())
                 }
             }
 
-            val promptText = if (mode == InteractionMode.VOICE) "[VOICE_MODE] $userText" else userText
-            val useTools = mode != InteractionMode.VOICE && enabledToolIds.isNotEmpty()
+            val disableThinking = mode == InteractionMode.VOICE
+            val promptText = if (disableThinking) "[VOICE_MODE] $userText" else userText
+            val useTools = !disableThinking && enabledToolIds.isNotEmpty()
             val toolsJson = if (useTools) buildToolSchemas(enabledToolIds) else null
             val toolCore = MonolithToolCore(appContext, onToolLog)
 
@@ -155,6 +162,7 @@ class RemoteLlmClient(
                     imageFilePath = imageFilePath,
                     maxContextTokens = maxContextTokens,
                     autoCompactEnabled = autoCompactEnabled,
+                    disableThinking = disableThinking,
                     toolsJson = toolsJson,
                     toolCore = toolCore,
                     onStatusChanged = onStatusChanged,
@@ -172,6 +180,7 @@ class RemoteLlmClient(
                     imageFilePath = imageFilePath,
                     maxContextTokens = maxContextTokens,
                     autoCompactEnabled = autoCompactEnabled,
+                    disableThinking = disableThinking,
                     toolsJson = toolsJson,
                     toolCore = toolCore,
                     onStatusChanged = onStatusChanged,
@@ -192,6 +201,7 @@ class RemoteLlmClient(
         imageFilePath: String?,
         maxContextTokens: Int,
         autoCompactEnabled: Boolean,
+        disableThinking: Boolean,
         toolsJson: JSONArray?,
         toolCore: MonolithToolCore,
         onStatusChanged: (String) -> Unit,
@@ -224,6 +234,7 @@ class RemoteLlmClient(
         var allowTools = toolsJson != null && toolsJson.length() > 0
         var retriedModel = false
         var retriedNoTools = false
+        var retriedNoThink = false
         var midCompactionCount = 0
         var round = 0
         while (round < 8 && !cancelRequested.get()) {
@@ -234,6 +245,9 @@ class RemoteLlmClient(
                 .put("messages", messages)
                 .put("stream", true)
                 .put("options", JSONObject().put("num_ctx", maxContextTokens))
+            if (disableThinking && !retriedNoThink) {
+                payload.put("think", false)
+            }
             if (allowTools && toolsJson != null && toolsJson.length() > 0) {
                 payload.put("tools", toolsJson)
             }
@@ -254,8 +268,14 @@ class RemoteLlmClient(
                         conn.errorStream?.bufferedReader()?.use { it.readText() }
                     }.getOrNull().orEmpty()
 
-                    // Auto-fallback 1: model does not support tools -> retry without tools
-                    if (code == 400 && allowTools && !retriedNoTools &&
+                    // Auto-fallback 0: model/server does not support think parameter -> retry without it
+                    if (code == 400 && disableThinking && !retriedNoThink &&
+                        errBody.contains("think", ignoreCase = true)
+                    ) {
+                        retriedNoThink = true
+                        retrySameRound = true
+                        round--
+                    } else if (code == 400 && allowTools && !retriedNoTools &&
                         errBody.contains("tool", ignoreCase = true)
                     ) {
                         allowTools = false
@@ -295,7 +315,7 @@ class RemoteLlmClient(
                             val msg = obj?.optJSONObject("message")
                             if (msg != null) {
                                 val think = msg.optString("thinking", "")
-                                if (think.isNotEmpty()) onThoughtDelta(think)
+                                if (!disableThinking && think.isNotEmpty()) onThoughtDelta(think)
 
                                 val content = msg.optString("content", "")
                                 if (content.isNotEmpty()) {
@@ -389,6 +409,7 @@ class RemoteLlmClient(
         imageFilePath: String?,
         maxContextTokens: Int,
         autoCompactEnabled: Boolean,
+        disableThinking: Boolean,
         toolsJson: JSONArray?,
         toolCore: MonolithToolCore,
         onStatusChanged: (String) -> Unit,
@@ -418,6 +439,7 @@ class RemoteLlmClient(
         }
 
         val endpoint = if (baseUrl.endsWith("/v1")) "$baseUrl/chat/completions" else "$baseUrl/v1/chat/completions"
+        var retriedNoThink = false
         var midCompactionCount = 0
         var round = 0
         while (round < 8 && !cancelRequested.get()) {
@@ -427,6 +449,9 @@ class RemoteLlmClient(
                 .put("model", modelName)
                 .put("messages", messages)
                 .put("stream", true)
+            if (disableThinking && !retriedNoThink) {
+                payload.put("chat_template_kwargs", JSONObject().put("enable_thinking", false))
+            }
             if (toolsJson != null && toolsJson.length() > 0) {
                 payload.put("tools", toolsJson)
             }
@@ -441,6 +466,11 @@ class RemoteLlmClient(
                 val code = conn.responseCode
                 if (code !in 200..299) {
                     val errBody = runCatching { conn.errorStream?.bufferedReader()?.use { it.readText() } }.getOrNull().orEmpty()
+                    if (code == 400 && disableThinking && !retriedNoThink) {
+                        retriedNoThink = true
+                        round--
+                        continue
+                    }
                     throw IllegalStateException("API HTTP $code: ${errBody.take(240)}")
                 }
 
@@ -458,7 +488,7 @@ class RemoteLlmClient(
                             if (delta != null) {
                                 val reasoning = delta.optString("reasoning_content", "")
                                     .ifEmpty { delta.optString("reasoning", "") }
-                                if (reasoning.isNotEmpty()) onThoughtDelta(reasoning)
+                                if (!disableThinking && reasoning.isNotEmpty()) onThoughtDelta(reasoning)
 
                                 val content = delta.optString("content", "")
                                 if (content.isNotEmpty()) {

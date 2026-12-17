@@ -95,6 +95,8 @@ data class MonolithUiState(
     val ttsEngineMode: TtsEngineMode = TtsEngineMode.ANDROID,
     val ttsSpeakerId: Int = SherpaVoiceEngine.DEFAULT_JP_SPEAKER_ID,
     val irodoriVoice: String = "a",
+    val irodoriVoiceOptions: List<Pair<String, String>> = IrodoriTtsEngine.VOICE_OPTIONS,
+    val isCapturingIrodoriVoice: Boolean = false,
     val ttsSpeechRate: Float = 1.05f,
     val androidTtsReady: Boolean = false,
     val systemPrompt: String = AppSettingsRepository.DEFAULT_SYSTEM_PROMPT,
@@ -106,6 +108,8 @@ data class MonolithUiState(
     val profiler: ProfilerSnapshot = ProfilerSnapshot(),
     val showProfilerDialog: Boolean = false,
     val memoryFolderPath: String = AppSettingsRepository.DEFAULT_MEMORY_FOLDER_PATH,
+    val skillsFolderPath: String = AppSettingsRepository.DEFAULT_SKILLS_FOLDER_PATH,
+    val modelsFolderPath: String = AppSettingsRepository.DEFAULT_MODELS_FOLDER_PATH,
     val exportFolderPath: String = AppSettingsRepository.DEFAULT_EXPORT_FOLDER_PATH,
     val archiveFolderPath: String = AppSettingsRepository.DEFAULT_ARCHIVE_FOLDER_PATH,
     val scheduledTasks: List<ScheduledTask> = emptyList(),
@@ -158,6 +162,8 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             resourceLimitMode = initialSettings.resourceLimitMode,
             visionEnabled = initialSettings.visionEnabled,
             memoryFolderPath = initialSettings.memoryFolderPath,
+            skillsFolderPath = initialSettings.skillsFolderPath,
+            modelsFolderPath = initialSettings.modelsFolderPath,
             exportFolderPath = initialSettings.exportFolderPath,
             archiveFolderPath = initialSettings.archiveFolderPath,
             scheduledTasks = scheduleRepo.loadAll()
@@ -273,6 +279,13 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         androidTts = androidTts,
         irodoriTts = irodoriTts,
         irodoriModelFileProvider = { _uiState.value.inventory?.irodoriModelFile ?: ModelPaths.scan(application).irodoriModelFile },
+        ensureKokoroReady = {
+            val inv = _uiState.value.inventory ?: ModelPaths.scan(application)
+            if (inv.isTtsReady) {
+                runCatching { voiceEngine.ensureTtsLoaded(inv) }
+            }
+            voiceEngine.isTtsReady
+        },
         scope = viewModelScope,
         onStateChanged = { state ->
             _uiState.update { it.copy(voiceState = state) }
@@ -297,6 +310,8 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
 
     private var activeGenJob: Job? = null
     private var voiceIdleReleaseJob: Job? = null
+    private var lastRandomIrodoriAudio: Triple<FloatArray, Int, Int>? = null
+    private var nextRandomIrodoriSeed: Int = 1
 
     init {
         androidTts.initialize { ready ->
@@ -306,6 +321,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 state.copy(androidTtsReady = ready, voiceReady = voiceOk)
             }
         }
+        _uiState.update { it.copy(irodoriVoiceOptions = irodoriTts.listVoiceOptions()) }
         loadSavedSessionsAndBoot()
         refreshProfilerMetrics()
     }
@@ -632,14 +648,16 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         }
         if (mode == TtsEngineMode.IRODORI) {
             val freshInv = ModelPaths.scan(getApplication())
+            val freshVoices = irodoriTts.listVoiceOptions()
             _uiState.update {
                 it.copy(
                     inventory = freshInv,
+                    irodoriVoiceOptions = freshVoices,
                     ttsEngineMode = mode,
                     statusBanner = if (freshInv.isIrodoriReady) {
                         "TTS: Irodori (${freshInv.irodoriModelFile?.name})"
                     } else {
-                        "Irodori GGUF未配置 (Downloadへ配置)"
+                        "Irodori GGUF未配置 (MonolithModelsへ配置)"
                     }
                 )
             }
@@ -665,7 +683,10 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
     fun setIrodoriVoice(voice: String) {
         settingsRepo.saveIrodoriVoice(voice)
         voiceController.irodoriVoice = voice
-        val label = IrodoriTtsEngine.VOICE_OPTIONS.firstOrNull { it.first == voice }?.second ?: voice
+        if (voice == "none") {
+            nextRandomIrodoriSeed = 1
+        }
+        val label = _uiState.value.irodoriVoiceOptions.firstOrNull { it.first == voice }?.second ?: voice
         _uiState.update { it.copy(irodoriVoice = voice, statusBanner = "Irodori: $label") }
     }
 
@@ -701,15 +722,29 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     }
                     _uiState.update { it.copy(inventory = freshInv, statusBanner = "Irodori 合成中...") }
                     val t0 = android.os.SystemClock.elapsedRealtime()
-                    val result = irodoriTts.synthesize(modelFile, sample, state.irodoriVoice)
+                    val useSeed = if (state.irodoriVoice == "none") {
+                        val s = nextRandomIrodoriSeed
+                        nextRandomIrodoriSeed = if (s >= 99) 1 else s + 1
+                        s
+                    } else {
+                        1
+                    }
+                    val result = irodoriTts.synthesize(modelFile, sample, state.irodoriVoice, state.ttsSpeechRate, seed = useSeed)
                     if (result != null && result.first.isNotEmpty()) {
+                        if (state.irodoriVoice == "none") {
+                            lastRandomIrodoriAudio = Triple(result.first, result.second, useSeed)
+                        }
                         val genSec = (android.os.SystemClock.elapsedRealtime() - t0) / 1000.0
                         val durSec = result.first.size.toDouble() / result.second.toDouble()
+                        val voiceLabel = _uiState.value.irodoriVoiceOptions.firstOrNull { it.first == state.irodoriVoice }?.second ?: state.irodoriVoice
+                        val seedNote = if (state.irodoriVoice == "none") "#$useSeed" else ""
                         _uiState.update {
                             it.copy(
                                 statusBanner = String.format(
                                     java.util.Locale.US,
-                                    "Irodori %.2fs / 音声 %.2fs",
+                                    "Irodori(%s%s) %.2fs / %.2fs",
+                                    voiceLabel,
+                                    seedNote,
                                     genSec,
                                     durSec
                                 )
@@ -718,20 +753,84 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                         playOneShotSamples(result.first, result.second)
                         scheduleVoiceEngineAutoRelease(20_000L)
                     } else {
-                        _uiState.update { it.copy(statusBanner = "Irodori 合成失敗") }
+                        val detail = irodoriTts.lastError?.let { ": $it" } ?: ""
+                        _uiState.update { it.copy(statusBanner = "Irodori 合成失敗$detail") }
                     }
                 }
                 TtsEngineMode.KOKORO -> {
+                    val freshInv = _uiState.value.inventory?.takeIf { it.isTtsReady } ?: ModelPaths.scan(getApplication())
+                    if (!freshInv.isTtsReady) {
+                        _uiState.update { it.copy(inventory = freshInv, statusBanner = "Kokoroモデル未配置 (MonolithModels/tts/kokoro)") }
+                        return@launch
+                    }
+                    if (!voiceEngine.isTtsReady) {
+                        _uiState.update { it.copy(inventory = freshInv, statusBanner = "Kokoro 読込中...") }
+                        runCatching { voiceEngine.ensureTtsLoaded(freshInv) }
+                    }
                     val generated = runCatching {
                         voiceEngine.synthesize(sample, state.ttsSpeakerId, state.ttsSpeechRate)
                     }.getOrNull()
                     if (generated != null && generated.samples.isNotEmpty()) {
-                        _uiState.update { it.copy(statusBanner = "Kokoro (#${state.ttsSpeakerId}) 合成成功 (${generated.samples.size} samples)") }
+                        _uiState.update { it.copy(statusBanner = "Kokoro (#${state.ttsSpeakerId}) 再生中") }
                         playOneShotSamples(generated.samples, voiceEngine.ttsSampleRate)
+                        scheduleVoiceEngineAutoRelease(20_000L)
                     } else {
-                        _uiState.update { it.copy(statusBanner = "Kokoro合成失敗 → Android標準TTSを推奨") }
+                        _uiState.update { it.copy(statusBanner = "Kokoro合成失敗") }
                     }
                 }
+            }
+        }
+    }
+
+    fun captureIrodoriRandomVoice() {
+        if (_uiState.value.isCapturingIrodoriVoice) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val freshInv = ModelPaths.scan(getApplication())
+            val modelFile = freshInv.irodoriModelFile
+            if (modelFile == null || !modelFile.exists()) {
+                _uiState.update { it.copy(inventory = freshInv, statusBanner = "Irodori GGUF未配置") }
+                return@launch
+            }
+            _uiState.update { it.copy(isCapturingIrodoriVoice = true, statusBanner = "声を固定中...") }
+            try {
+                val cached = lastRandomIrodoriAudio
+                val (samples, sr, seedUsed) = if (cached != null && cached.first.isNotEmpty()) {
+                    cached
+                } else {
+                    val sample = "モノリスエージェントの音声テストです。聞こえていますか？"
+                    val res = irodoriTts.synthesize(modelFile, sample, "none", 1.0f, seed = 1)
+                    if (res == null || res.first.isEmpty()) {
+                        val detail = irodoriTts.lastError?.let { ": $it" } ?: ""
+                        _uiState.update { it.copy(isCapturingIrodoriVoice = false, statusBanner = "音声生成失敗$detail") }
+                        return@launch
+                    }
+                    Triple(res.first, res.second, 1)
+                }
+                val created = irodoriTts.createVoiceFromPcm(
+                    modelFile = modelFile,
+                    samples = samples,
+                    sampleRateHz = sr,
+                    voiceName = "voice_seed$seedUsed"
+                )
+                if (created != null) {
+                    val (newKey, newLabel) = created
+                    val updatedList = irodoriTts.listVoiceOptions()
+                    settingsRepo.saveIrodoriVoice(newKey)
+                    voiceController.irodoriVoice = newKey
+                    _uiState.update {
+                        it.copy(
+                            isCapturingIrodoriVoice = false,
+                            irodoriVoiceOptions = updatedList,
+                            irodoriVoice = newKey,
+                            statusBanner = "固定: $newLabel"
+                        )
+                    }
+                } else {
+                    val detail = irodoriTts.lastError?.let { ": $it" } ?: ""
+                    _uiState.update { it.copy(isCapturingIrodoriVoice = false, statusBanner = "固定失敗$detail") }
+                }
+            } catch (e: Exception) {
+                _uiState.update { it.copy(isCapturingIrodoriVoice = false, statusBanner = "固定失敗: ${e.message}") }
             }
         }
     }
@@ -789,6 +888,20 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         settingsRepo.saveMemoryFolderPath(clean)
         _uiState.update { it.copy(memoryFolderPath = clean, statusBanner = "Memory: $clean") }
         applyConversationSettings()
+    }
+
+    fun saveSkillsFolderPath(path: String) {
+        val clean = path.trim().ifBlank { AppSettingsRepository.DEFAULT_SKILLS_FOLDER_PATH }
+        settingsRepo.saveSkillsFolderPath(clean)
+        _uiState.update { it.copy(skillsFolderPath = clean, statusBanner = "Skills: $clean") }
+        applyConversationSettings()
+    }
+
+    fun saveModelsFolderPath(path: String) {
+        val clean = path.trim().ifBlank { AppSettingsRepository.DEFAULT_MODELS_FOLDER_PATH }
+        settingsRepo.saveModelsFolderPath(clean)
+        _uiState.update { it.copy(modelsFolderPath = clean, statusBanner = "Models: $clean") }
+        refreshAndInitializeModels()
     }
 
     fun saveExportFolderPath(path: String) {
@@ -904,6 +1017,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 systemPrompt = state.systemPrompt,
                 enabledToolIds = state.enabledToolIds,
                 memoryFolderPath = state.memoryFolderPath,
+                skillsFolderPath = state.skillsFolderPath,
                 compactedSummary = buildCombinedCompactedContext(state.compactedSummary, state.compactedBlocks)
                 )
             }
@@ -984,6 +1098,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     systemPrompt = stateSnap.systemPrompt,
                     enabledToolIds = stateSnap.enabledToolIds,
                     memoryFolderPath = stateSnap.memoryFolderPath,
+                    skillsFolderPath = stateSnap.skillsFolderPath,
                     initialHistory = stateSnap.messages.drop(stateSnap.compactedCount.coerceIn(0, stateSnap.messages.size)),
                     compactedSummary = buildCombinedCompactedContext(stateSnap.compactedSummary, stateSnap.compactedBlocks)
                 )
@@ -1086,6 +1201,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                         systemPrompt = _uiState.value.systemPrompt,
                         enabledToolIds = _uiState.value.enabledToolIds,
                         memoryFolderPath = _uiState.value.memoryFolderPath,
+                        skillsFolderPath = _uiState.value.skillsFolderPath,
                         compactedSummary = buildCombinedCompactedContext(latestTarget.compactedSummary, latestTarget.compactedBlocks)
                     )
                     llmManager.loadedSessionId = latestTarget.id
@@ -1138,6 +1254,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                             systemPrompt = _uiState.value.systemPrompt,
                             enabledToolIds = _uiState.value.enabledToolIds,
                             memoryFolderPath = _uiState.value.memoryFolderPath,
+                        skillsFolderPath = _uiState.value.skillsFolderPath,
                             compactedSummary = buildCombinedCompactedContext(next.compactedSummary, next.compactedBlocks)
                         )
                     }
@@ -1204,6 +1321,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                         systemPrompt = _uiState.value.systemPrompt,
                         enabledToolIds = _uiState.value.enabledToolIds,
                         memoryFolderPath = _uiState.value.memoryFolderPath,
+                        skillsFolderPath = _uiState.value.skillsFolderPath,
                         compactedSummary = buildCombinedCompactedContext(nextSummary, nextBlocks)
                     )
                 }
@@ -1430,7 +1548,9 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
 
         // Always allocate a voice epoch so toggling voice mode ON/OFF mid-stream works seamlessly
         val voiceEpoch = voiceController.markGenerationStarted()
-        val chunker = SentenceChunker()
+        val chunker = SentenceChunker(
+            minClauseChars = if (stateNow.ttsEngineMode == TtsEngineMode.IRODORI) 24 else 6
+        )
 
         val selectedOpt = activeModelOption(stateNow)
         val priorHistory = targetPriorMessages.drop(targetCompactedCount.coerceIn(0, targetPriorMessages.size))
@@ -1526,10 +1646,11 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     modelName = selectedOpt.modelName,
                     systemPrompt = stateNow.systemPrompt,
                     memoryFolderPath = stateNow.memoryFolderPath,
+                    skillsFolderPath = stateNow.skillsFolderPath,
                     compactedSummary = combinedCompacted,
                     history = priorHistory,
                     userText = llmPrompt,
-                    mode = mode,
+                    mode = if (voiceController.isRunning) InteractionMode.VOICE else mode,
                     maxContextTokens = stateNow.maxContextTokens,
                     enabledToolIds = stateNow.enabledToolIds,
                     imageFilePath = imagePathForLlm,
@@ -1550,15 +1671,18 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                         systemPrompt = stateNow.systemPrompt,
                         enabledToolIds = stateNow.enabledToolIds,
                         memoryFolderPath = stateNow.memoryFolderPath,
-                        compactedSummary = combinedCompacted
+                    skillsFolderPath = stateNow.skillsFolderPath,
+                        compactedSummary = combinedCompacted,
+                        enableThinking = (mode != InteractionMode.VOICE && !voiceController.isRunning)
                     )
                     llmManager.loadedSessionId = targetSessionId
                 }
                 llmManager.streamReply(
                     userText = llmPrompt,
-                    mode = mode,
+                    mode = if (voiceController.isRunning) InteractionMode.VOICE else mode,
                     imageFilePath = imagePathForLlm,
                     autoCompactEnabled = stateNow.autoCompactEnabled,
+                    historyForModeSwitch = priorHistory,
                     onStatusChanged = { st ->
                         AgentForegroundService.updateStatus(getApplication(), st)
                         updateAssistantMessage(targetSessionId, assistantMsg.id) { msg ->
@@ -1764,6 +1888,11 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     }
                 }
             } else {
+                if (_uiState.value.ttsEngineMode == TtsEngineMode.KOKORO && !voiceEngine.isTtsReady && inv.isTtsReady) {
+                    viewModelScope.launch(Dispatchers.IO) {
+                        runCatching { voiceEngine.ensureTtsLoaded(inv) }
+                    }
+                }
                 val started = voiceController.start(currentlyGenerating = _uiState.value.isGenerating)
                 _uiState.update {
                     it.copy(
@@ -1847,6 +1976,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                             systemPrompt = _uiState.value.systemPrompt,
                             enabledToolIds = _uiState.value.enabledToolIds,
                             memoryFolderPath = _uiState.value.memoryFolderPath,
+                        skillsFolderPath = _uiState.value.skillsFolderPath,
                             compactedSummary = combined
                         )
                     }
@@ -2037,7 +2167,10 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun setShowSettingsScreen(show: Boolean) {
-        if (show) refreshSchedulesAndSessions()
+        if (show) {
+            refreshSchedulesAndSessions()
+            _uiState.update { it.copy(irodoriVoiceOptions = irodoriTts.listVoiceOptions()) }
+        }
         _uiState.update { it.copy(showSettingsScreen = show, showSetupDialog = false) }
     }
 
