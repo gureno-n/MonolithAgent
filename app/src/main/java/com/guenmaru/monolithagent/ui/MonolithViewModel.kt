@@ -109,6 +109,7 @@ data class MonolithUiState(
     val showProfilerDialog: Boolean = false,
     val memoryFolderPath: String = AppSettingsRepository.DEFAULT_MEMORY_FOLDER_PATH,
     val skillsFolderPath: String = AppSettingsRepository.DEFAULT_SKILLS_FOLDER_PATH,
+    val modelsFolderPath: String = AppSettingsRepository.DEFAULT_MODELS_FOLDER_PATH,
     val exportFolderPath: String = AppSettingsRepository.DEFAULT_EXPORT_FOLDER_PATH,
     val archiveFolderPath: String = AppSettingsRepository.DEFAULT_ARCHIVE_FOLDER_PATH,
     val scheduledTasks: List<ScheduledTask> = emptyList(),
@@ -162,6 +163,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             visionEnabled = initialSettings.visionEnabled,
             memoryFolderPath = initialSettings.memoryFolderPath,
             skillsFolderPath = initialSettings.skillsFolderPath,
+            modelsFolderPath = initialSettings.modelsFolderPath,
             exportFolderPath = initialSettings.exportFolderPath,
             archiveFolderPath = initialSettings.archiveFolderPath,
             scheduledTasks = scheduleRepo.loadAll()
@@ -893,6 +895,13 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         settingsRepo.saveSkillsFolderPath(clean)
         _uiState.update { it.copy(skillsFolderPath = clean, statusBanner = "Skills: $clean") }
         applyConversationSettings()
+    }
+
+    fun saveModelsFolderPath(path: String) {
+        val clean = path.trim().ifBlank { AppSettingsRepository.DEFAULT_MODELS_FOLDER_PATH }
+        settingsRepo.saveModelsFolderPath(clean)
+        _uiState.update { it.copy(modelsFolderPath = clean, statusBanner = "Models: $clean") }
+        refreshAndInitializeModels()
     }
 
     fun saveExportFolderPath(path: String) {

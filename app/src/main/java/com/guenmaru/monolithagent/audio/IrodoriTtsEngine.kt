@@ -86,7 +86,7 @@ class IrodoriTtsEngine(private val context: Context) {
      */
     fun discoverCustomVoices(): List<Triple<String, String, File>> {
         val dirs = buildList {
-            ModelPaths.getExternalModelsRoot()?.let { ext ->
+            ModelPaths.getExternalModelsRoot(context)?.let { ext ->
                 add(File(ext, "tts/irodori"))
                 add(ext)
             }
@@ -217,7 +217,7 @@ class IrodoriTtsEngine(private val context: Context) {
 
             val wavFile = File(context.cacheDir, "irodori_capture.wav")
             val outDir = runCatching {
-                val ext = ModelPaths.getExternalModelsRoot()
+                val ext = ModelPaths.getExternalModelsRoot(context)
                 if (ext != null && Environment.isExternalStorageManager()) {
                     File(ext, "tts/irodori").apply { mkdirs() }
                 } else {

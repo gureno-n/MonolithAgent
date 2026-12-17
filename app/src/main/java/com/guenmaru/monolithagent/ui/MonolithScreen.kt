@@ -281,6 +281,7 @@ private fun MonolithScreenContent(
             onSaveSystemPrompt = { viewModel.saveSystemPrompt(it) },
             onSaveMemoryFolderPath = { viewModel.saveMemoryFolderPath(it) },
             onSaveSkillsFolderPath = { viewModel.saveSkillsFolderPath(it) },
+            onSaveModelsFolderPath = { viewModel.saveModelsFolderPath(it) },
             onSaveExportFolderPath = { viewModel.saveExportFolderPath(it) },
             onSaveArchiveFolderPath = { viewModel.saveArchiveFolderPath(it) },
             onResetSystemPrompt = { viewModel.resetSystemPromptToDefault() },

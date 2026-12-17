@@ -102,6 +102,7 @@ fun SettingsScreen(
     onSaveSystemPrompt: (String) -> Unit,
     onSaveMemoryFolderPath: (String) -> Unit,
     onSaveSkillsFolderPath: (String) -> Unit,
+    onSaveModelsFolderPath: (String) -> Unit,
     onSaveExportFolderPath: (String) -> Unit,
     onSaveArchiveFolderPath: (String) -> Unit,
     onResetSystemPrompt: () -> Unit,
@@ -120,6 +121,7 @@ fun SettingsScreen(
     var promptDraft by remember(state.systemPrompt) { mutableStateOf(state.systemPrompt) }
     var memoryPathDraft by remember(state.memoryFolderPath) { mutableStateOf(state.memoryFolderPath) }
     var skillsPathDraft by remember(state.skillsFolderPath) { mutableStateOf(state.skillsFolderPath) }
+    var modelsPathDraft by remember(state.modelsFolderPath) { mutableStateOf(state.modelsFolderPath) }
     var exportPathDraft by remember(state.exportFolderPath) { mutableStateOf(state.exportFolderPath) }
     var archivePathDraft by remember(state.archiveFolderPath) { mutableStateOf(state.archiveFolderPath) }
     var remoteUrlDraft by remember(state.remoteBaseUrl) { mutableStateOf(state.remoteBaseUrl) }
@@ -437,6 +439,13 @@ fun SettingsScreen(
                         value = skillsPathDraft,
                         onValueChange = { skillsPathDraft = it },
                         onSave = { onSaveSkillsFolderPath(skillsPathDraft) }
+                    )
+                    HorizontalDivider(color = colors.border.copy(alpha = 0.6f), thickness = 1.dp)
+                    FolderPathSettingRow(
+                        label = "Models",
+                        value = modelsPathDraft,
+                        onValueChange = { modelsPathDraft = it },
+                        onSave = { onSaveModelsFolderPath(modelsPathDraft) }
                     )
                     HorizontalDivider(color = colors.border.copy(alpha = 0.6f), thickness = 1.dp)
                     FolderPathSettingRow(

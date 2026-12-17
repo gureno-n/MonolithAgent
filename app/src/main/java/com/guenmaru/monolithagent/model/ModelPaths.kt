@@ -2,6 +2,7 @@ package com.guenmaru.monolithagent.model
 
 import android.content.Context
 import android.os.Environment
+import com.guenmaru.monolithagent.data.AppSettingsRepository
 import java.io.File
 
 /**
@@ -54,8 +55,17 @@ object ModelPaths {
 
     const val SHARED_MODELS_SUBPATH = "Documents/MonolithModels"
 
-    fun getExternalModelsRoot(): File? = runCatching {
-        File(Environment.getExternalStorageDirectory(), SHARED_MODELS_SUBPATH)
+    fun getExternalModelsRoot(context: Context? = null): File? = runCatching {
+        val configured = if (context != null) {
+            AppSettingsRepository(context).loadModelsFolderPath()
+        } else {
+            SHARED_MODELS_SUBPATH
+        }
+        if (configured.startsWith("/")) {
+            File(configured)
+        } else {
+            File(Environment.getExternalStorageDirectory(), configured)
+        }
     }.getOrNull()
 
     fun getModelsRoot(context: Context): File {
@@ -65,7 +75,7 @@ object ModelPaths {
     }
 
     private fun getSearchRoots(context: Context): List<File> = buildList {
-        getExternalModelsRoot()?.takeIf { it.exists() && it.isDirectory }?.let { add(it) }
+        getExternalModelsRoot(context)?.takeIf { it.exists() && it.isDirectory }?.let { add(it) }
         add(getModelsRoot(context))
     }
 
