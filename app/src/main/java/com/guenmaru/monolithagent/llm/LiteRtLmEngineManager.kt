@@ -63,6 +63,7 @@ class LiteRtLmEngineManager(
     private var activeSystemPrompt: String = AppSettingsRepository.DEFAULT_SYSTEM_PROMPT
     private var activeEnabledToolIds: Set<String> = ToolCatalog.defaultEnabledIds
     private var activeMemoryFolderPath: String = AppSettingsRepository.DEFAULT_MEMORY_FOLDER_PATH
+    private var activeSkillsFolderPath: String = AppSettingsRepository.DEFAULT_SKILLS_FOLDER_PATH
     private var activeCompactedSummary: String = ""
     private val gson = Gson()
     private val cancelRequested = AtomicBoolean(false)
@@ -89,6 +90,7 @@ class LiteRtLmEngineManager(
         systemPrompt: String = AppSettingsRepository.DEFAULT_SYSTEM_PROMPT,
         enabledToolIds: Set<String> = ToolCatalog.defaultEnabledIds,
         memoryFolderPath: String = AppSettingsRepository.DEFAULT_MEMORY_FOLDER_PATH,
+        skillsFolderPath: String = AppSettingsRepository.DEFAULT_SKILLS_FOLDER_PATH,
         initialHistory: List<ChatMessage> = emptyList(),
         compactedSummary: String = ""
     ): Result<String> = withContext(dispatcher) {
@@ -157,6 +159,7 @@ class LiteRtLmEngineManager(
             activeSystemPrompt = systemPrompt.ifBlank { AppSettingsRepository.DEFAULT_SYSTEM_PROMPT }
             activeEnabledToolIds = enabledToolIds
             activeMemoryFolderPath = memoryFolderPath.trim().ifBlank { AppSettingsRepository.DEFAULT_MEMORY_FOLDER_PATH }
+            activeSkillsFolderPath = skillsFolderPath.trim().ifBlank { AppSettingsRepository.DEFAULT_SKILLS_FOLDER_PATH }
             activeCompactedSummary = compactedSummary
             conversation = createUnifiedConversation(readyEngine, initialHistory, compactedSummary)
             chosenLabel
@@ -190,7 +193,7 @@ class LiteRtLmEngineManager(
             【リアルタイム音声会話モード】
             - 思考出力は行わず、自然な日本語の口語で1〜3文以内に即答すること。
         """.trimIndent()
-        val skillsBlock = if (enableThinking) SkillIndexScanner.buildPromptSection(activeMemoryFolderPath) else ""
+        val skillsBlock = if (enableThinking) SkillIndexScanner.buildPromptSection(activeSkillsFolderPath, activeMemoryFolderPath) else ""
         val runtimeContext = "$basePrompt\n\n$qualityDirectives\n\n現在日時: $nowStr JST（最新情報の検索時はこの年・日付を基準にすること）\n共有メモリフォルダ: $memPathFull（記憶・STATUS.md・進捗の参照や編集はこのフォルダを基準に行うこと）$skillsBlock"
         val summaryBlock = if (compactedSummary.isNotBlank()) {
             "\n\n【これまでの会話の圧縮要約】\n${compactedSummary.trim()}"
@@ -267,6 +270,7 @@ class LiteRtLmEngineManager(
         systemPrompt: String? = null,
         enabledToolIds: Set<String>? = null,
         memoryFolderPath: String? = null,
+        skillsFolderPath: String? = null,
         compactedSummary: String = "",
         enableThinking: Boolean = true
     ): Result<Unit> = withContext(dispatcher) {
@@ -280,6 +284,9 @@ class LiteRtLmEngineManager(
             }
             if (memoryFolderPath != null) {
                 activeMemoryFolderPath = memoryFolderPath.trim().ifBlank { AppSettingsRepository.DEFAULT_MEMORY_FOLDER_PATH }
+            }
+            if (skillsFolderPath != null) {
+                activeSkillsFolderPath = skillsFolderPath.trim().ifBlank { AppSettingsRepository.DEFAULT_SKILLS_FOLDER_PATH }
             }
             conversation?.let { conv ->
                 runCatching { conv.close() }

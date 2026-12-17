@@ -280,6 +280,7 @@ private fun MonolithScreenContent(
             onCaptureIrodoriVoice = { viewModel.captureIrodoriRandomVoice() },
             onSaveSystemPrompt = { viewModel.saveSystemPrompt(it) },
             onSaveMemoryFolderPath = { viewModel.saveMemoryFolderPath(it) },
+            onSaveSkillsFolderPath = { viewModel.saveSkillsFolderPath(it) },
             onSaveExportFolderPath = { viewModel.saveExportFolderPath(it) },
             onSaveArchiveFolderPath = { viewModel.saveArchiveFolderPath(it) },
             onResetSystemPrompt = { viewModel.resetSystemPromptToDefault() },

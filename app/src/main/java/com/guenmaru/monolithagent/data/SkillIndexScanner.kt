@@ -4,27 +4,34 @@ import android.os.Environment
 import java.io.File
 
 /**
- * Lightweight progressive-disclosure index of Markdown skill files under the user's Memory/Context folder.
- * Injects only (title + exact path) into the system prompt so even small local models can open the right
- * skill via readTextFile on step 1 without blind filesystem searches.
+ * Lightweight progressive-disclosure index of Markdown skill files.
+ * Scans the configured Skills folder first, then falls back to Memory/Context skill subfolders.
+ * Injects only (title + exact path) into the system prompt so even small local models can open
+ * the right skill via readTextFile on step 1 without blind filesystem searches.
  */
 object SkillIndexScanner {
 
-    fun buildPromptSection(memoryFolderPath: String, maxSkills: Int = 20): String {
-        val clean = memoryFolderPath.trim()
-        if (clean.isEmpty()) return ""
-        val baseDir = if (clean.startsWith("/")) {
-            File(clean)
-        } else {
-            File(Environment.getExternalStorageDirectory(), clean)
-        }
-
+    fun buildPromptSection(
+        skillsFolderPath: String,
+        memoryFolderPath: String = "",
+        maxSkills: Int = 20
+    ): String {
         val candidateDirs = buildList {
-            add(File(baseDir, "assets/skills"))
-            add(File(baseDir, "skills"))
-            baseDir.parentFile?.let { parent ->
-                add(File(parent, "assets/skills"))
-                add(File(parent, "skills"))
+            val cleanSkills = skillsFolderPath.trim()
+            if (cleanSkills.isNotEmpty()) {
+                val skillsDir = resolvePath(cleanSkills)
+                add(skillsDir)
+                add(File(skillsDir, "skills"))
+            }
+            val cleanMemory = memoryFolderPath.trim()
+            if (cleanMemory.isNotEmpty()) {
+                val baseDir = resolvePath(cleanMemory)
+                add(File(baseDir, "assets/skills"))
+                add(File(baseDir, "skills"))
+                baseDir.parentFile?.let { parent ->
+                    add(File(parent, "assets/skills"))
+                    add(File(parent, "skills"))
+                }
             }
         }
 
@@ -51,6 +58,14 @@ object SkillIndexScanner {
             for ((title, path) in entries) {
                 append("\n- $title: $path")
             }
+        }
+    }
+
+    private fun resolvePath(path: String): File {
+        return if (path.startsWith("/")) {
+            File(path)
+        } else {
+            File(Environment.getExternalStorageDirectory(), path)
         }
     }
 

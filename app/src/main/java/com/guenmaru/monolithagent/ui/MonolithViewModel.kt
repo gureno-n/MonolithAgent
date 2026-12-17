@@ -108,6 +108,7 @@ data class MonolithUiState(
     val profiler: ProfilerSnapshot = ProfilerSnapshot(),
     val showProfilerDialog: Boolean = false,
     val memoryFolderPath: String = AppSettingsRepository.DEFAULT_MEMORY_FOLDER_PATH,
+    val skillsFolderPath: String = AppSettingsRepository.DEFAULT_SKILLS_FOLDER_PATH,
     val exportFolderPath: String = AppSettingsRepository.DEFAULT_EXPORT_FOLDER_PATH,
     val archiveFolderPath: String = AppSettingsRepository.DEFAULT_ARCHIVE_FOLDER_PATH,
     val scheduledTasks: List<ScheduledTask> = emptyList(),
@@ -160,6 +161,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             resourceLimitMode = initialSettings.resourceLimitMode,
             visionEnabled = initialSettings.visionEnabled,
             memoryFolderPath = initialSettings.memoryFolderPath,
+            skillsFolderPath = initialSettings.skillsFolderPath,
             exportFolderPath = initialSettings.exportFolderPath,
             archiveFolderPath = initialSettings.archiveFolderPath,
             scheduledTasks = scheduleRepo.loadAll()
@@ -886,6 +888,13 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         applyConversationSettings()
     }
 
+    fun saveSkillsFolderPath(path: String) {
+        val clean = path.trim().ifBlank { AppSettingsRepository.DEFAULT_SKILLS_FOLDER_PATH }
+        settingsRepo.saveSkillsFolderPath(clean)
+        _uiState.update { it.copy(skillsFolderPath = clean, statusBanner = "Skills: $clean") }
+        applyConversationSettings()
+    }
+
     fun saveExportFolderPath(path: String) {
         val clean = path.trim().ifBlank { AppSettingsRepository.DEFAULT_EXPORT_FOLDER_PATH }
         settingsRepo.saveExportFolderPath(clean)
@@ -999,6 +1008,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 systemPrompt = state.systemPrompt,
                 enabledToolIds = state.enabledToolIds,
                 memoryFolderPath = state.memoryFolderPath,
+                skillsFolderPath = state.skillsFolderPath,
                 compactedSummary = buildCombinedCompactedContext(state.compactedSummary, state.compactedBlocks)
                 )
             }
@@ -1079,6 +1089,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     systemPrompt = stateSnap.systemPrompt,
                     enabledToolIds = stateSnap.enabledToolIds,
                     memoryFolderPath = stateSnap.memoryFolderPath,
+                    skillsFolderPath = stateSnap.skillsFolderPath,
                     initialHistory = stateSnap.messages.drop(stateSnap.compactedCount.coerceIn(0, stateSnap.messages.size)),
                     compactedSummary = buildCombinedCompactedContext(stateSnap.compactedSummary, stateSnap.compactedBlocks)
                 )
@@ -1181,6 +1192,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                         systemPrompt = _uiState.value.systemPrompt,
                         enabledToolIds = _uiState.value.enabledToolIds,
                         memoryFolderPath = _uiState.value.memoryFolderPath,
+                        skillsFolderPath = _uiState.value.skillsFolderPath,
                         compactedSummary = buildCombinedCompactedContext(latestTarget.compactedSummary, latestTarget.compactedBlocks)
                     )
                     llmManager.loadedSessionId = latestTarget.id
@@ -1233,6 +1245,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                             systemPrompt = _uiState.value.systemPrompt,
                             enabledToolIds = _uiState.value.enabledToolIds,
                             memoryFolderPath = _uiState.value.memoryFolderPath,
+                        skillsFolderPath = _uiState.value.skillsFolderPath,
                             compactedSummary = buildCombinedCompactedContext(next.compactedSummary, next.compactedBlocks)
                         )
                     }
@@ -1299,6 +1312,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                         systemPrompt = _uiState.value.systemPrompt,
                         enabledToolIds = _uiState.value.enabledToolIds,
                         memoryFolderPath = _uiState.value.memoryFolderPath,
+                        skillsFolderPath = _uiState.value.skillsFolderPath,
                         compactedSummary = buildCombinedCompactedContext(nextSummary, nextBlocks)
                     )
                 }
@@ -1623,6 +1637,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     modelName = selectedOpt.modelName,
                     systemPrompt = stateNow.systemPrompt,
                     memoryFolderPath = stateNow.memoryFolderPath,
+                    skillsFolderPath = stateNow.skillsFolderPath,
                     compactedSummary = combinedCompacted,
                     history = priorHistory,
                     userText = llmPrompt,
@@ -1647,6 +1662,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                         systemPrompt = stateNow.systemPrompt,
                         enabledToolIds = stateNow.enabledToolIds,
                         memoryFolderPath = stateNow.memoryFolderPath,
+                    skillsFolderPath = stateNow.skillsFolderPath,
                         compactedSummary = combinedCompacted,
                         enableThinking = (mode != InteractionMode.VOICE && !voiceController.isRunning)
                     )
@@ -1951,6 +1967,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                             systemPrompt = _uiState.value.systemPrompt,
                             enabledToolIds = _uiState.value.enabledToolIds,
                             memoryFolderPath = _uiState.value.memoryFolderPath,
+                        skillsFolderPath = _uiState.value.skillsFolderPath,
                             compactedSummary = combined
                         )
                     }

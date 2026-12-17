@@ -110,6 +110,7 @@ class RemoteLlmClient(
         modelName: String,
         systemPrompt: String,
         memoryFolderPath: String,
+        skillsFolderPath: String = AppSettingsRepository.DEFAULT_SKILLS_FOLDER_PATH,
         compactedSummary: String,
         history: List<ChatMessage>,
         userText: String,
@@ -135,7 +136,7 @@ class RemoteLlmClient(
                 append("\n\n現在日時: $nowStr JST（最新情報の検索時はこの年・日付を基準にすること）")
                 append("\n共有メモリフォルダ: $memFull（記憶・STATUS.md・進捗の参照や編集はこのフォルダを基準に行うこと）")
                 if (mode != InteractionMode.VOICE) {
-                    val skillsBlock = SkillIndexScanner.buildPromptSection(memoryFolderPath)
+                    val skillsBlock = SkillIndexScanner.buildPromptSection(skillsFolderPath, memoryFolderPath)
                     if (skillsBlock.isNotEmpty()) append(skillsBlock)
                 }
                 if (compactedSummary.isNotBlank()) {

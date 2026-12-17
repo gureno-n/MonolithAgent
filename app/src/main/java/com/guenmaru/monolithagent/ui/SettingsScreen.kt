@@ -101,6 +101,7 @@ fun SettingsScreen(
     onCaptureIrodoriVoice: () -> Unit,
     onSaveSystemPrompt: (String) -> Unit,
     onSaveMemoryFolderPath: (String) -> Unit,
+    onSaveSkillsFolderPath: (String) -> Unit,
     onSaveExportFolderPath: (String) -> Unit,
     onSaveArchiveFolderPath: (String) -> Unit,
     onResetSystemPrompt: () -> Unit,
@@ -118,6 +119,7 @@ fun SettingsScreen(
     val colors = LocalMonolithColors.current
     var promptDraft by remember(state.systemPrompt) { mutableStateOf(state.systemPrompt) }
     var memoryPathDraft by remember(state.memoryFolderPath) { mutableStateOf(state.memoryFolderPath) }
+    var skillsPathDraft by remember(state.skillsFolderPath) { mutableStateOf(state.skillsFolderPath) }
     var exportPathDraft by remember(state.exportFolderPath) { mutableStateOf(state.exportFolderPath) }
     var archivePathDraft by remember(state.archiveFolderPath) { mutableStateOf(state.archiveFolderPath) }
     var remoteUrlDraft by remember(state.remoteBaseUrl) { mutableStateOf(state.remoteBaseUrl) }
@@ -428,6 +430,13 @@ fun SettingsScreen(
                         value = memoryPathDraft,
                         onValueChange = { memoryPathDraft = it },
                         onSave = { onSaveMemoryFolderPath(memoryPathDraft) }
+                    )
+                    HorizontalDivider(color = colors.border.copy(alpha = 0.6f), thickness = 1.dp)
+                    FolderPathSettingRow(
+                        label = "Skills",
+                        value = skillsPathDraft,
+                        onValueChange = { skillsPathDraft = it },
+                        onSave = { onSaveSkillsFolderPath(skillsPathDraft) }
                     )
                     HorizontalDivider(color = colors.border.copy(alpha = 0.6f), thickness = 1.dp)
                     FolderPathSettingRow(
