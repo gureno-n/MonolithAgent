@@ -37,6 +37,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Single-owner manager for LiteRT-LM Engine and Conversation.
@@ -70,6 +71,7 @@ class LiteRtLmEngineManager(
     @Volatile
     private var activeSummaryConv: Conversation? = null
     private val isClosed = AtomicBoolean(false)
+    private val holdsGlobalEngineSlot = AtomicBoolean(false)
 
     @Volatile
     var resourceLimitActive: Boolean = false
@@ -96,6 +98,9 @@ class LiteRtLmEngineManager(
     ): Result<String> = withContext(dispatcher) {
         runCatching {
             closeInternal()
+            if (holdsGlobalEngineSlot.compareAndSet(false, true)) {
+                activeEngineCount.incrementAndGet()
+            }
             Engine.setNativeMinLogSeverity(LogSeverity.ERROR)
 
             val cacheDir = File(appContext.cacheDir, "litertlm_cache").apply { mkdirs() }
@@ -149,8 +154,12 @@ class LiteRtLmEngineManager(
                 }
             }
 
-            val readyEngine = initializedEngine
-                ?: throw (lastErr ?: IllegalStateException("LiteRT-LM engine failed to initialize"))
+            val readyEngine = initializedEngine ?: run {
+                if (holdsGlobalEngineSlot.compareAndSet(true, false)) {
+                    activeEngineCount.decrementAndGet()
+                }
+                throw (lastErr ?: IllegalStateException("LiteRT-LM engine failed to initialize"))
+            }
 
             engine = readyEngine
             activeBackendName = chosenLabel
@@ -690,6 +699,9 @@ class LiteRtLmEngineManager(
             runCatching { eng.close() }
         }
         engine = null
+        if (holdsGlobalEngineSlot.compareAndSet(true, false)) {
+            activeEngineCount.decrementAndGet()
+        }
         activeBackendName = "NONE"
         activeVisionEnabled = false
     }
@@ -761,5 +773,11 @@ class LiteRtLmEngineManager(
             }
         }
         return false
+    }
+
+    companion object {
+        private val activeEngineCount = AtomicInteger(0)
+
+        fun hasActiveEngine(): Boolean = activeEngineCount.get() > 0
     }
 }
