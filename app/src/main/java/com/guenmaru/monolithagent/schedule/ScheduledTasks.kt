@@ -105,6 +105,11 @@ class ScheduleRepository(context: Context) {
 object ScheduleManager {
     const val KEY_TASK_ID = "task_id"
 
+    @Volatile
+    var onTaskUpdated: (() -> Unit)? = null
+
+    fun sessionIdForTask(taskId: String) = "sched_$taskId"
+
     private fun uniqueWorkName(taskId: String) = "monolith_sched_$taskId"
 
     fun syncTask(context: Context, task: ScheduledTask) {
@@ -186,88 +191,113 @@ class MonolithScheduleWorker(
                 onTextDelta = { textBuf.append(it) }
             )
         } else {
-            // Prevent double-loading a second ~3.6 GB local Gemma 4 GPU engine in the same process
-            if (LiteRtLmEngineManager.hasActiveEngine()) {
-                scheduleRepo.updateTaskResult(taskId, "スキップ: メイン画面でローカルLLM起動中", "")
-                return Result.success()
-            }
-
-            val inventory = ModelPaths.scan(applicationContext)
-            val llmFile = inventory.llmModelFile
-            if (!inventory.isLlmReady || llmFile == null) {
-                scheduleRepo.updateTaskResult(taskId, "エラー: LLM未配置", "")
-                return Result.success()
-            }
-
-            val localMaxTokens = settings.maxContextTokens.coerceIn(2048, 8192)
-            val manager = LiteRtLmEngineManager(applicationContext) { log -> toolLogs += log }
-            try {
-                val initRes = manager.initialize(
-                    modelFile = llmFile,
-                    preferGpu = true,
-                    maxNumTokens = localMaxTokens,
-                    systemPrompt = settings.systemPrompt,
-                    enabledToolIds = settings.enabledToolIds,
-                    memoryFolderPath = settings.memoryFolderPath,
-                    skillsFolderPath = settings.skillsFolderPath
+            val sharedManager = LiteRtLmEngineManager.getActiveManager()
+            if (sharedManager != null) {
+                // Reuse the already-loaded in-process Gemma 4 engine via a lightweight temporary Conversation
+                val oneShot = sharedManager.runOneShotPrompt(
+                    userPrompt = task.prompt,
+                    systemPrompt = settings.systemPrompt
                 )
-                if (initRes.isFailure) {
-                    val msg = initRes.exceptionOrNull()?.message ?: "LLM init failed"
-                    scheduleRepo.updateTaskResult(taskId, "エラー: $msg", "")
+                oneShot.onSuccess { textBuf.append(it) }
+                oneShot.map { Unit }
+            } else if (LiteRtLmEngineManager.hasActiveEngine()) {
+                scheduleRepo.updateTaskResult(taskId, "スキップ: ローカルLLM初期化中", "")
+                ScheduleManager.onTaskUpdated?.invoke()
+                return Result.success()
+            } else {
+                val inventory = ModelPaths.scan(applicationContext)
+                val llmFile = inventory.llmModelFile
+                if (!inventory.isLlmReady || llmFile == null) {
+                    scheduleRepo.updateTaskResult(taskId, "エラー: LLM未配置", "")
+                    ScheduleManager.onTaskUpdated?.invoke()
                     return Result.success()
                 }
 
-                manager.streamReply(
-                    userText = task.prompt,
-                    mode = InteractionMode.TEXT,
-                    onThoughtDelta = { thoughtBuf.append(it) },
-                    onTextDelta = { textBuf.append(it) }
-                )
-            } finally {
-                manager.close()
+                val localMaxTokens = settings.maxContextTokens.coerceIn(2048, 8192)
+                val manager = LiteRtLmEngineManager(applicationContext) { log -> toolLogs += log }
+                try {
+                    val initRes = manager.initialize(
+                        modelFile = llmFile,
+                        preferGpu = true,
+                        maxNumTokens = localMaxTokens,
+                        systemPrompt = settings.systemPrompt,
+                        enabledToolIds = settings.enabledToolIds,
+                        memoryFolderPath = settings.memoryFolderPath,
+                        skillsFolderPath = settings.skillsFolderPath
+                    )
+                    if (initRes.isFailure) {
+                        val msg = initRes.exceptionOrNull()?.message ?: "LLM init failed"
+                        scheduleRepo.updateTaskResult(taskId, "エラー: $msg", "")
+                        ScheduleManager.onTaskUpdated?.invoke()
+                        return Result.success()
+                    }
+
+                    manager.streamReply(
+                        userText = task.prompt,
+                        mode = InteractionMode.TEXT,
+                        onThoughtDelta = { thoughtBuf.append(it) },
+                        onTextDelta = { textBuf.append(it) }
+                    )
+                } finally {
+                    manager.close()
+                }
             }
         }
 
         val output = textBuf.toString().trim()
         if (runRes.isSuccess) {
             val sessionRepo = SessionRepository(applicationContext)
-            val session = ChatSession(
-                title = "[定期] ${task.name}".take(32),
-                messages = listOf(
-                    ChatMessage(role = MessageRole.USER, text = task.prompt, mode = InteractionMode.TEXT),
-                    ChatMessage(
-                        role = MessageRole.ASSISTANT,
-                        text = output.ifBlank { "(応答なし)" },
-                        thought = thoughtBuf.toString().trim(),
-                        toolLogs = toolLogs.toList(),
-                        mode = InteractionMode.TEXT,
-                        isStreaming = false
-                    )
+            val dedicatedId = ScheduleManager.sessionIdForTask(task.id)
+            val existing = sessionRepo.loadAll().firstOrNull { it.id == dedicatedId }
+            val nowMs = System.currentTimeMillis()
+            val newMessages = listOf(
+                ChatMessage(role = MessageRole.USER, text = task.prompt, mode = InteractionMode.TEXT, timestampMs = nowMs),
+                ChatMessage(
+                    role = MessageRole.ASSISTANT,
+                    text = output.ifBlank { "(応答なし)" },
+                    thought = thoughtBuf.toString().trim(),
+                    toolLogs = toolLogs.toList(),
+                    mode = InteractionMode.TEXT,
+                    isStreaming = false,
+                    timestampMs = nowMs + 1
                 )
             )
+            val session = (existing ?: ChatSession(
+                id = dedicatedId,
+                title = task.name.take(32),
+                createdAtMs = nowMs,
+                scheduledTaskId = task.id
+            )).copy(
+                title = task.name.take(32),
+                updatedAtMs = nowMs,
+                messages = (existing?.messages.orEmpty() + newMessages).takeLast(80),
+                scheduledTaskId = task.id
+            )
             sessionRepo.save(session)
-            scheduleRepo.updateTaskResult(taskId, "成功", output)
-            postNotification(task.name, output.ifBlank { "定期タスクが完了しました。" })
+            val posted = postNotification(task.name, output.ifBlank { "定期タスクが完了しました。" })
+            val statusLabel = if (posted) "成功" else "成功 (通知権限オフ)"
+            scheduleRepo.updateTaskResult(taskId, statusLabel, output)
         } else {
             val err = runRes.exceptionOrNull()?.message ?: "実行エラー"
             scheduleRepo.updateTaskResult(taskId, "エラー: $err", output)
             postNotification(task.name, "エラー: $err")
         }
+        ScheduleManager.onTaskUpdated?.invoke()
         return Result.success()
     }
 
-    private fun postNotification(title: String, body: String) {
+    private fun postNotification(title: String, body: String): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
                 applicationContext,
                 android.Manifest.permission.POST_NOTIFICATIONS
             ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) return
+            if (!granted) return false
         }
         val nm = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val channelId = "monolith_schedules"
+        val channelId = "monolith_schedules_v2"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val ch = NotificationChannel(channelId, "定期実行タスク", NotificationManager.IMPORTANCE_DEFAULT)
+            val ch = NotificationChannel(channelId, "定期実行タスク", NotificationManager.IMPORTANCE_HIGH)
             nm.createNotificationChannel(ch)
         }
         val launchIntent = Intent(applicationContext, MainActivity::class.java).apply {
@@ -284,9 +314,12 @@ class MonolithScheduleWorker(
             .setContentTitle("MonolithAgent [定期]: $title")
             .setContentText(body.take(120))
             .setStyle(NotificationCompat.BigTextStyle().bigText(body.take(600)))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
             .setContentIntent(contentPendingIntent)
             .setAutoCancel(true)
             .build()
         nm.notify(title.hashCode(), notif)
+        return true
     }
 }

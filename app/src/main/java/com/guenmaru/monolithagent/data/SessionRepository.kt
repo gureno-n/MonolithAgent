@@ -30,7 +30,8 @@ class SessionRepository(appContext: Context) {
         val messages: List<StoredMessageDto>? = null,
         val compactedSummary: String? = null,
         val compactedBlocks: List<String>? = null,
-        val compactedCount: Int? = null
+        val compactedCount: Int? = null,
+        val scheduledTaskId: String? = null
     )
 
     private data class StoredMessageDto(
@@ -78,7 +79,8 @@ class SessionRepository(appContext: Context) {
                     messages = msgs,
                     compactedSummary = dto.compactedSummary.orEmpty(),
                     compactedBlocks = dto.compactedBlocks.orEmpty(),
-                    compactedCount = (dto.compactedCount ?: 0).coerceIn(0, msgs.size)
+                    compactedCount = (dto.compactedCount ?: 0).coerceIn(0, msgs.size),
+                    scheduledTaskId = dto.scheduledTaskId
                 )
             }.getOrNull()
         }.sortedByDescending { it.updatedAtMs }
@@ -110,7 +112,8 @@ class SessionRepository(appContext: Context) {
             },
             compactedSummary = session.compactedSummary,
             compactedBlocks = session.compactedBlocks,
-            compactedCount = session.compactedCount
+            compactedCount = session.compactedCount,
+            scheduledTaskId = session.scheduledTaskId
         )
         val json = gson.toJson(dto)
         runCatching {

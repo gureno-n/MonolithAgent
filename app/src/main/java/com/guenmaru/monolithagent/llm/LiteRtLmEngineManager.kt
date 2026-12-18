@@ -162,6 +162,7 @@ class LiteRtLmEngineManager(
             }
 
             engine = readyEngine
+            activeManagerRef = this@LiteRtLmEngineManager
             activeBackendName = chosenLabel
             activeVisionEnabled = visionOk
             activeMaxTokens = maxNumTokens
@@ -699,6 +700,7 @@ class LiteRtLmEngineManager(
             runCatching { eng.close() }
         }
         engine = null
+        if (activeManagerRef === this) activeManagerRef = null
         if (holdsGlobalEngineSlot.compareAndSet(true, false)) {
             activeEngineCount.decrementAndGet()
         }
@@ -775,9 +777,54 @@ class LiteRtLmEngineManager(
         return false
     }
 
+    suspend fun runOneShotPrompt(
+        userPrompt: String,
+        systemPrompt: String = AppSettingsRepository.DEFAULT_SYSTEM_PROMPT
+    ): Result<String> = withContext(dispatcher) {
+        runCatching {
+            val eng = engine ?: throw IllegalStateException("LLM engine is not initialized")
+            val nowStr = SimpleDateFormat("yyyy-MM-dd (E) HH:mm", Locale.JAPAN).format(Date())
+            val fullSys = "${systemPrompt.ifBlank { AppSettingsRepository.DEFAULT_SYSTEM_PROMPT }}\n\n現在日時: $nowStr JST\n定期実行タスクの通知文として、簡潔な日本語で直接返答してください。"
+            val tempConv = eng.createConversation(
+                ConversationConfig(
+                    systemInstruction = Contents.of(fullSys),
+                    tools = emptyList(),
+                    samplerConfig = SamplerConfig(topK = 40, topP = 0.90, temperature = 0.6),
+                    automaticToolCalling = false,
+                    thinkingConfig = ThinkingConfig(enableThinking = false)
+                )
+            )
+            val sb = StringBuilder()
+            try {
+                tempConv.sendMessageAsync(
+                    userPrompt,
+                    emptyMap(),
+                    null,
+                    null,
+                    null,
+                    null,
+                    ThinkingConfig(enableThinking = false),
+                    null,
+                    ToolChoice.None
+                ).collect { msg: Message ->
+                    val chunk = extractText(msg)
+                    if (chunk.isNotEmpty()) sb.append(chunk)
+                }
+            } finally {
+                runCatching { tempConv.close() }
+            }
+            sb.toString().trim()
+        }
+    }
+
     companion object {
         private val activeEngineCount = AtomicInteger(0)
 
+        @Volatile
+        private var activeManagerRef: LiteRtLmEngineManager? = null
+
         fun hasActiveEngine(): Boolean = activeEngineCount.get() > 0
+
+        fun getActiveManager(): LiteRtLmEngineManager? = activeManagerRef?.takeIf { it.isReady }
     }
 }

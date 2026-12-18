@@ -39,6 +39,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
@@ -109,6 +110,7 @@ fun SettingsScreen(
     onToggleTool: (String, Boolean) -> Unit,
     onSetAllTools: (Boolean) -> Unit,
     onAddScheduledTask: (name: String, prompt: String, intervalMin: Long) -> Unit,
+    onUpdateScheduledTask: (taskId: String, name: String, prompt: String, intervalMin: Long) -> Unit,
     onToggleScheduledTask: (String, Boolean) -> Unit,
     onDeleteScheduledTask: (String) -> Unit,
     onRunScheduledTaskNow: (String) -> Unit,
@@ -128,6 +130,7 @@ fun SettingsScreen(
     var remoteApiKeyDraft by remember(state.remoteApiKey) { mutableStateOf(state.remoteApiKey) }
     val isRemoteModel = state.availableModels.firstOrNull { it.id == state.selectedModelId }?.provider == LlmProvider.REMOTE
     var showAddScheduleDialog by remember { mutableStateOf(false) }
+    var editingScheduleTask by remember { mutableStateOf<ScheduledTask?>(null) }
 
     val promptTokens = remember(promptDraft) { ToolCatalog.estimateTextTokens(promptDraft) }
     val toolsTokens = remember(state.enabledToolIds) { ToolCatalog.estimateToolsTokens(state.enabledToolIds) }
@@ -724,6 +727,7 @@ fun SettingsScreen(
                                 task = task,
                                 fmt = fmt,
                                 onToggle = { onToggleScheduledTask(task.id, it) },
+                                onEdit = { editingScheduleTask = task },
                                 onRunNow = { onRunScheduledTaskNow(task.id) },
                                 onDelete = { onDeleteScheduledTask(task.id) }
                             )
@@ -781,6 +785,16 @@ fun SettingsScreen(
                 showAddScheduleDialog = false
             },
             onDismiss = { showAddScheduleDialog = false }
+        )
+    }
+    editingScheduleTask?.let { target ->
+        AddScheduleDialog(
+            initialTask = target,
+            onConfirm = { name, prompt, interval ->
+                onUpdateScheduledTask(target.id, name, prompt, interval)
+                editingScheduleTask = null
+            },
+            onDismiss = { editingScheduleTask = null }
         )
     }
 }
@@ -968,6 +982,7 @@ private fun ScheduleTaskRow(
     task: ScheduledTask,
     fmt: SimpleDateFormat,
     onToggle: (Boolean) -> Unit,
+    onEdit: () -> Unit,
     onRunNow: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -978,6 +993,7 @@ private fun ScheduleTaskRow(
             .clip(RoundedCornerShape(8.dp))
             .background(colors.card)
             .border(1.dp, colors.border, RoundedCornerShape(8.dp))
+            .clickable { onEdit() }
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
@@ -991,6 +1007,9 @@ private fun ScheduleTaskRow(
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace
                 )
+            }
+            IconButton(onClick = onEdit, modifier = Modifier.size(32.dp)) {
+                Icon(Icons.Default.Edit, contentDescription = "編集", tint = colors.accentPrimary, modifier = Modifier.size(16.dp))
             }
             IconButton(onClick = onRunNow, modifier = Modifier.size(32.dp)) {
                 Icon(Icons.Default.PlayArrow, contentDescription = "実行", tint = colors.accentSecondary, modifier = Modifier.size(18.dp))
@@ -1018,20 +1037,21 @@ private fun ScheduleTaskRow(
 
 @Composable
 private fun AddScheduleDialog(
+    initialTask: ScheduledTask? = null,
     onConfirm: (name: String, prompt: String, intervalMin: Long) -> Unit,
     onDismiss: () -> Unit
 ) {
     val colors = LocalMonolithColors.current
-    var name by remember { mutableStateOf("") }
-    var prompt by remember { mutableStateOf("") }
+    var name by remember(initialTask?.id) { mutableStateOf(initialTask?.name ?: "") }
+    var prompt by remember(initialTask?.id) { mutableStateOf(initialTask?.prompt ?: "") }
     val intervals = listOf(15L to "15m", 30L to "30m", 60L to "1h", 180L to "3h", 360L to "6h", 720L to "12h", 1440L to "24h")
-    var selectedInterval by remember { mutableStateOf(60L) }
+    var selectedInterval by remember(initialTask?.id) { mutableStateOf(initialTask?.intervalMinutes ?: 60L) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = colors.surface,
         titleContentColor = colors.textPrimary,
-        title = { Text("定期実行", fontWeight = FontWeight.Bold) },
+        title = { Text(if (initialTask != null) "定期実行を編集" else "定期実行", fontWeight = FontWeight.Bold) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(
@@ -1083,7 +1103,7 @@ private fun AddScheduleDialog(
                 enabled = prompt.isNotBlank(),
                 onClick = { onConfirm(name, prompt, selectedInterval) }
             ) {
-                Text("追加", color = colors.accentPrimary, fontWeight = FontWeight.Bold)
+                Text(if (initialTask != null) "保存" else "追加", color = colors.accentPrimary, fontWeight = FontWeight.Bold)
             }
         },
         dismissButton = {

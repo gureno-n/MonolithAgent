@@ -345,8 +345,27 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun refreshSchedulesAndSessions() {
-        val loadedSessions = sessionRepo.loadAll()
         val loadedTasks = scheduleRepo.loadAll()
+        val loadedSessionsRaw = sessionRepo.loadAll()
+        val existingIds = loadedSessionsRaw.map { it.id }.toSet()
+        val createdForTasks = mutableListOf<ChatSession>()
+        val nowMs = System.currentTimeMillis()
+        for (t in loadedTasks) {
+            val sid = ScheduleManager.sessionIdForTask(t.id)
+            if (sid !in existingIds) {
+                val s = ChatSession(
+                    id = sid,
+                    title = t.name.take(32),
+                    createdAtMs = nowMs,
+                    updatedAtMs = nowMs,
+                    messages = emptyList(),
+                    scheduledTaskId = t.id
+                )
+                sessionRepo.save(s)
+                createdForTasks += s
+            }
+        }
+        val loadedSessions = (createdForTasks + loadedSessionsRaw).sortedByDescending { it.updatedAtMs }
         _uiState.update { state ->
             val merged = if (loadedSessions.isEmpty()) state.sessions else loadedSessions
             state.copy(sessions = merged, scheduledTasks = loadedTasks)
@@ -1037,7 +1056,54 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         val updated = listOf(task) + _uiState.value.scheduledTasks
         scheduleRepo.saveAll(updated)
         ScheduleManager.syncTask(getApplication(), task)
-        _uiState.update { it.copy(scheduledTasks = updated, statusBanner = "定期タスクを追加しました") }
+        val nowMs = System.currentTimeMillis()
+        val schedSession = ChatSession(
+            id = ScheduleManager.sessionIdForTask(task.id),
+            title = task.name.take(32),
+            createdAtMs = nowMs,
+            updatedAtMs = nowMs,
+            messages = emptyList(),
+            scheduledTaskId = task.id
+        )
+        sessionRepo.save(schedSession)
+        _uiState.update { state ->
+            val mergedSessions = listOf(schedSession) + state.sessions.filterNot { it.id == schedSession.id }
+            state.copy(
+                scheduledTasks = updated,
+                sessions = mergedSessions,
+                statusBanner = "定期タスクと専用チャットを追加しました"
+            )
+        }
+    }
+
+    fun updateScheduledTask(taskId: String, name: String, prompt: String, intervalMinutes: Long) {
+        val cleanPrompt = prompt.trim()
+        if (cleanPrompt.isEmpty()) return
+        val cleanName = name.trim().ifBlank { cleanPrompt.take(18) }
+        val cleanInterval = intervalMinutes.coerceAtLeast(15L)
+        val updated = _uiState.value.scheduledTasks.map { t ->
+            if (t.id == taskId) {
+                t.copy(name = cleanName, prompt = cleanPrompt, intervalMinutes = cleanInterval)
+            } else t
+        }
+        scheduleRepo.saveAll(updated)
+        updated.firstOrNull { it.id == taskId }?.let { ScheduleManager.syncTask(getApplication(), it) }
+        val dedicatedId = ScheduleManager.sessionIdForTask(taskId)
+        val updatedSessions = _uiState.value.sessions.map { s ->
+            if (s.id == dedicatedId) {
+                val renamed = s.copy(title = cleanName.take(32))
+                sessionRepo.save(renamed)
+                renamed
+            } else s
+        }
+        _uiState.update { state ->
+            state.copy(
+                scheduledTasks = updated,
+                sessions = updatedSessions,
+                activeSessionTitle = if (state.activeSessionId == dedicatedId) cleanName.take(32) else state.activeSessionTitle,
+                statusBanner = "定期タスクを更新しました"
+            )
+        }
     }
 
     fun toggleScheduledTask(taskId: String, enabled: Boolean) {
@@ -1057,8 +1123,22 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun runScheduledTaskNow(taskId: String) {
+        ScheduleManager.onTaskUpdated = { refreshSchedulesAndSessions() }
+        val notifGranted = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                getApplication(),
+                android.Manifest.permission.POST_NOTIFICATIONS
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
         ScheduleManager.runNow(getApplication(), taskId)
-        _uiState.update { it.copy(statusBanner = "定期タスクをバックグラウンドで実行開始しました") }
+        val msg = if (notifGranted) {
+            "定期タスクを実行中..."
+        } else {
+            "通知権限がオフです。「通知」ボタンで許可してください（タスクは実行中）"
+        }
+        _uiState.update { it.copy(statusBanner = msg) }
     }
 
     fun refreshAndInitializeModels() {
@@ -1439,21 +1519,18 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             return
         }
 
-        val displayUserText = when {
-            trimmed.isNotEmpty() -> trimmed
-            attachment?.isImage == true -> "この画像について説明してください。"
-            else -> "この添付ファイルの内容を確認してください。"
-        }
+        val displayUserText = trimmed
 
         val llmPrompt = when {
             attachment == null -> displayUserText
-            attachment.isImage -> displayUserText
-            attachment.textPreview != null -> {
-                "[添付ファイル: ${attachment.displayName}]\n```\n${attachment.textPreview}\n```\n\n$displayUserText"
+            attachment.isImage -> displayUserText.ifBlank { "[添付画像: ${attachment.displayName}]" }
+            attachment.textPreview != null -> buildString {
+                append("[添付ファイル: ${attachment.displayName}]\n```\n${attachment.textPreview}\n```")
+                if (displayUserText.isNotEmpty()) append("\n\n$displayUserText")
             }
-            else -> {
-                "[添付ファイル: ${attachment.displayName} (MIME: ${attachment.mimeType}, 保存パス: ${attachment.localPath})]\n" +
-                    "※テキスト以外のバイナリファイルです。必要に応じて説明または案内してください。\n\n$displayUserText"
+            else -> buildString {
+                append("[添付ファイル: ${attachment.displayName} (MIME: ${attachment.mimeType}, 保存パス: ${attachment.localPath})]")
+                if (displayUserText.isNotEmpty()) append("\n\n$displayUserText")
             }
         }
         val imagePathForLlm = if (attachment?.isImage == true) attachment.localPath else null
@@ -1514,7 +1591,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             val nextMsgs = baseMsgs + userMsg + assistantMsg
             val curTitle = if (isViewingTarget) state.activeSessionTitle else (state.sessions.firstOrNull { it.id == targetSessionId }?.title ?: "新しいチャット")
             val newTitle = if (baseMsgs.isEmpty()) {
-                displayUserText.replace("\n", " ").take(28).ifBlank { "新しいチャット" }
+                displayUserText.replace("\n", " ").ifBlank { attachment?.displayName.orEmpty() }.take(28).ifBlank { "新しいチャット" }
             } else {
                 curTitle
             }

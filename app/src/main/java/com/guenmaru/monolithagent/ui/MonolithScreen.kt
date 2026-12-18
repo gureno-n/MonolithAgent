@@ -288,6 +288,7 @@ private fun MonolithScreenContent(
             onToggleTool = { id, on -> viewModel.toggleTool(id, on) },
             onSetAllTools = { viewModel.setAllToolsEnabled(it) },
             onAddScheduledTask = { n, p, i -> viewModel.addScheduledTask(n, p, i) },
+            onUpdateScheduledTask = { id, n, p, i -> viewModel.updateScheduledTask(id, n, p, i) },
             onToggleScheduledTask = { id, on -> viewModel.toggleScheduledTask(id, on) },
             onDeleteScheduledTask = { viewModel.deleteScheduledTask(it) },
             onRunScheduledTaskNow = { viewModel.runScheduledTaskNow(it) },
@@ -865,66 +866,80 @@ private fun SessionDrawerContent(
             HorizontalDivider(color = colors.border, thickness = 1.dp)
             Spacer(Modifier.height(8.dp))
 
+            val scheduledSessions = remember(sessions) { sessions.filter { it.isScheduledSession } }
+            val normalSessions = remember(sessions) { sessions.filterNot { it.isScheduledSession } }
+            var scheduledExpanded by remember { mutableStateOf(true) }
+
             LazyColumn(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                items(sessions, key = { it.id }) { session ->
-                    val isActive = session.id == activeSessionId
-                    val isRunning = session.id == generatingSessionId
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (isActive) colors.chipSelectedBg else Color.Transparent)
-                            .border(
-                                1.dp,
-                                if (isActive) colors.accentPrimary.copy(alpha = 0.45f) else Color.Transparent,
-                                RoundedCornerShape(8.dp)
-                            )
-                            .clickable { onSelectSession(session.id) }
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
+                if (scheduledSessions.isNotEmpty()) {
+                    item(key = "__scheduled_header__") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(colors.bg.copy(alpha = 0.65f))
+                                .border(1.dp, colors.accentSecondary.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+                                .clickable { scheduledExpanded = !scheduledExpanded }
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
                             Text(
-                                text = session.title,
-                                color = if (isActive) colors.textPrimary else colors.textSecondary,
-                                fontSize = 13.sp,
-                                fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                text = "定期実行 (${scheduledSessions.size})",
+                                color = colors.accentSecondary,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold
                             )
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Text(
-                                    text = "${dateFmt.format(Date(session.updatedAtMs))} · ${session.messages.size}",
-                                    color = colors.textSecondary.copy(alpha = 0.75f),
-                                    fontSize = 10.sp,
-                                    fontFamily = FontFamily.Monospace
-                                )
-                                if (isRunning) {
-                                    Text(
-                                        text = "RUN",
-                                        color = colors.accentPrimary,
-                                        fontSize = 9.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                            }
-                        }
-                        IconButton(onClick = { onDeleteSession(session.id) }, modifier = Modifier.size(30.dp)) {
-                            Icon(
-                                Icons.Default.DeleteOutline,
-                                contentDescription = "削除",
-                                tint = colors.textSecondary.copy(alpha = 0.7f),
-                                modifier = Modifier.size(16.dp)
+                            Text(
+                                text = if (scheduledExpanded) "▼ 格納" else "▶ 展開",
+                                color = colors.textSecondary,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace
                             )
                         }
                     }
+                    if (scheduledExpanded) {
+                        items(scheduledSessions, key = { it.id }) { session ->
+                            SessionDrawerRow(
+                                session = session,
+                                isActive = session.id == activeSessionId,
+                                isRunning = session.id == generatingSessionId,
+                                isScheduled = true,
+                                dateFmt = dateFmt,
+                                onSelect = { onSelectSession(session.id) },
+                                onDelete = { onDeleteSession(session.id) }
+                            )
+                        }
+                    }
+                    item(key = "__scheduled_divider__") {
+                        Spacer(Modifier.height(2.dp))
+                        HorizontalDivider(color = colors.border, thickness = 1.dp)
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = "CHATS (${normalSessions.size})",
+                            color = colors.textSecondary.copy(alpha = 0.8f),
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+
+                items(normalSessions, key = { it.id }) { session ->
+                    SessionDrawerRow(
+                        session = session,
+                        isActive = session.id == activeSessionId,
+                        isRunning = session.id == generatingSessionId,
+                        isScheduled = false,
+                        dateFmt = dateFmt,
+                        onSelect = { onSelectSession(session.id) },
+                        onDelete = { onDeleteSession(session.id) }
+                    )
                 }
             }
 
@@ -940,6 +955,73 @@ private fun SessionDrawerContent(
                 Spacer(Modifier.width(6.dp))
                 Text("設定", color = colors.accentPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
             }
+        }
+    }
+}
+
+@Composable
+private fun SessionDrawerRow(
+    session: ChatSession,
+    isActive: Boolean,
+    isRunning: Boolean,
+    isScheduled: Boolean,
+    dateFmt: SimpleDateFormat,
+    onSelect: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val colors = LocalMonolithColors.current
+    val accent = if (isScheduled) colors.accentSecondary else colors.accentPrimary
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (isActive) colors.chipSelectedBg else Color.Transparent)
+            .border(
+                1.dp,
+                if (isActive) accent.copy(alpha = 0.5f) else Color.Transparent,
+                RoundedCornerShape(8.dp)
+            )
+            .clickable { onSelect() }
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = session.title.removePrefix("[定期] "),
+                color = if (isActive) colors.textPrimary else colors.textSecondary,
+                fontSize = 13.sp,
+                fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "${dateFmt.format(Date(session.updatedAtMs))} · ${session.messages.size}",
+                    color = colors.textSecondary.copy(alpha = 0.75f),
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+                if (isRunning) {
+                    Text(
+                        text = "RUN",
+                        color = accent,
+                        fontSize = 9.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+        IconButton(onClick = onDelete, modifier = Modifier.size(30.dp)) {
+            Icon(
+                Icons.Default.DeleteOutline,
+                contentDescription = "削除",
+                tint = colors.textSecondary.copy(alpha = 0.7f),
+                modifier = Modifier.size(16.dp)
+            )
         }
     }
 }
@@ -1148,15 +1230,16 @@ private fun ChatBubble(
                     }
                 }
 
-                Spacer(Modifier.height(4.dp))
                 if (!isUser && message.isStreaming && message.text.isBlank()) {
+                    Spacer(Modifier.height(4.dp))
                     val rawStatus = message.statusText.ifBlank { "Loading..." }
                     val isThinkingDuplicate = message.thought.isNotBlank() &&
                         (rawStatus == "Thinking..." || rawStatus == "Processing..." || rawStatus == "Generating..." || rawStatus == "Loading...")
                     if (!isThinkingDuplicate) {
                         StatusLineIndicator(statusText = rawStatus)
                     }
-                } else {
+                } else if (message.text.isNotBlank()) {
+                    Spacer(Modifier.height(4.dp))
                     SelectionContainer {
                         Text(
                             text = message.text,

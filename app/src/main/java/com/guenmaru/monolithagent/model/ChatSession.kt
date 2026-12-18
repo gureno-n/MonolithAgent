@@ -10,5 +10,9 @@ data class ChatSession(
     val messages: List<ChatMessage> = emptyList(),
     val compactedSummary: String = "",
     val compactedBlocks: List<String> = emptyList(),
-    val compactedCount: Int = 0
-)
+    val compactedCount: Int = 0,
+    val scheduledTaskId: String? = null
+) {
+    val isScheduledSession: Boolean
+        get() = !scheduledTaskId.isNullOrBlank() || title.startsWith("[定期]")
+}
