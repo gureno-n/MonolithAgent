@@ -191,7 +191,8 @@ class LiteRtLmEngineManager(
         )
 
         val nowStr = SimpleDateFormat("yyyy-MM-dd (E) HH:mm", Locale.JAPAN).format(Date())
-        val basePrompt = activeSystemPrompt.ifBlank { AppSettingsRepository.DEFAULT_SYSTEM_PROMPT }
+        val rawBasePrompt = activeSystemPrompt.ifBlank { AppSettingsRepository.DEFAULT_SYSTEM_PROMPT }
+        val basePrompt = if (enableThinking) stripVoiceModeLines(rawBasePrompt) else rawBasePrompt
         val memPathFull = if (activeMemoryFolderPath.startsWith("/")) activeMemoryFolderPath else "/storage/emulated/0/$activeMemoryFolderPath"
         val qualityDirectives = if (enableThinking) """
             【ローカル推論・精度優先ルール】
@@ -361,7 +362,7 @@ class LiteRtLmEngineManager(
             } finally {
                 runCatching { tempConv.close() }
             }
-            sb.toString().trim().ifBlank {
+            sanitizeOutputText(sb.toString()).ifBlank {
                 throw IllegalStateException("要約の生成が空でした")
             }
         }
@@ -708,6 +709,17 @@ class LiteRtLmEngineManager(
         activeVisionEnabled = false
     }
 
+    private fun stripVoiceModeLines(prompt: String): String {
+        return prompt.lineSequence()
+            .filterNot { it.contains("[VOICE_MODE]") }
+            .joinToString("\n")
+            .trim()
+    }
+
+    private fun sanitizeOutputText(text: String): String {
+        return text.replace(Regex("""\[VOICE_MODE\]\s*"""), "").trim()
+    }
+
     private fun extractText(message: Message): String {
         val parts = message.contents.contents
         if (parts.isEmpty()) return ""
@@ -784,7 +796,8 @@ class LiteRtLmEngineManager(
         runCatching {
             val eng = engine ?: throw IllegalStateException("LLM engine is not initialized")
             val nowStr = SimpleDateFormat("yyyy-MM-dd (E) HH:mm", Locale.JAPAN).format(Date())
-            val fullSys = "${systemPrompt.ifBlank { AppSettingsRepository.DEFAULT_SYSTEM_PROMPT }}\n\n現在日時: $nowStr JST\n定期実行タスクの通知文として、簡潔な日本語で直接返答してください。"
+            val cleanSys = stripVoiceModeLines(systemPrompt.ifBlank { AppSettingsRepository.DEFAULT_SYSTEM_PROMPT })
+            val fullSys = "$cleanSys\n\n現在日時: $nowStr JST\n定期実行タスクの通知文として、簡潔な日本語で直接返答してください。"
             val tempConv = eng.createConversation(
                 ConversationConfig(
                     systemInstruction = Contents.of(fullSys),

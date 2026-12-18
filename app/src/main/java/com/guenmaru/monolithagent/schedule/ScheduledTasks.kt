@@ -245,7 +245,7 @@ class MonolithScheduleWorker(
             }
         }
 
-        val output = textBuf.toString().trim()
+        val output = textBuf.toString().replace(Regex("""\[VOICE_MODE\]\s*"""), "").trim()
         if (runRes.isSuccess) {
             val sessionRepo = SessionRepository(applicationContext)
             val dedicatedId = ScheduleManager.sessionIdForTask(task.id)
