@@ -213,15 +213,16 @@ class MonolithScheduleWorker(
                     return Result.success()
                 }
 
-                val localMaxTokens = settings.maxContextTokens.coerceIn(2048, 8192)
                 val manager = LiteRtLmEngineManager(applicationContext) { log -> toolLogs += log }
                 try {
+                    // Lightweight background cold-start: CPU + 2048 ctx + no tools to avoid Android background GPU/OOM kills
                     val initRes = manager.initialize(
                         modelFile = llmFile,
-                        preferGpu = true,
-                        maxNumTokens = localMaxTokens,
+                        preferGpu = false,
+                        enableVision = false,
+                        maxNumTokens = 2048,
                         systemPrompt = settings.systemPrompt,
-                        enabledToolIds = settings.enabledToolIds,
+                        enabledToolIds = emptySet(),
                         memoryFolderPath = settings.memoryFolderPath,
                         skillsFolderPath = settings.skillsFolderPath
                     )
@@ -232,12 +233,12 @@ class MonolithScheduleWorker(
                         return Result.success()
                     }
 
-                    manager.streamReply(
-                        userText = task.prompt,
-                        mode = InteractionMode.TEXT,
-                        onThoughtDelta = { thoughtBuf.append(it) },
-                        onTextDelta = { textBuf.append(it) }
+                    val oneShot = manager.runOneShotPrompt(
+                        userPrompt = task.prompt,
+                        systemPrompt = settings.systemPrompt
                     )
+                    oneShot.onSuccess { textBuf.append(it) }
+                    oneShot.map { Unit }
                 } finally {
                     manager.close()
                 }
