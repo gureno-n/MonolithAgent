@@ -25,7 +25,8 @@ data class ModelInventory(
     val ttsVoicesFile: File?,
     val ttsDataDir: File?,
     val ttsLexiconFile: File?,
-    val irodoriModelFile: File? = null
+    val irodoriModelFile: File? = null,
+    val embeddingModelFile: File? = null
 ) {
     val isLlmReady: Boolean get() = llmModelFile != null && llmModelFile.exists()
     val isVadReady: Boolean get() = vadModelFile != null && vadModelFile.exists()
@@ -42,6 +43,7 @@ data class ModelInventory(
         }
 
     val isIrodoriReady: Boolean get() = irodoriModelFile?.exists() == true
+    val isEmbeddingReady: Boolean get() = embeddingModelFile?.exists() == true
     val isVoicePipelineReady: Boolean get() = isLlmReady && isVadReady && isSttReady && (isTtsReady || isIrodoriReady)
 }
 
@@ -91,7 +93,7 @@ object ModelPaths {
             for (root in roots) {
                 for (dir in listOf(File(root, "llm"), root)) {
                     dir.listFiles()
-                        ?.filter { it.isFile && it.name.endsWith(".litertlm", ignoreCase = true) }
+                        ?.filter { it.isFile && it.name.endsWith(".litertlm", ignoreCase = true) && !it.name.contains("embedding", ignoreCase = true) }
                         ?.sortedBy { it.name.lowercase() }
                         ?.forEach { f ->
                             val pathKey = runCatching { f.canonicalPath }.getOrDefault(f.absolutePath)
@@ -122,6 +124,9 @@ object ModelPaths {
         // 5. Irodori-TTS GGUF
         val irodoriModel = findIrodoriModel(roots)
 
+        // 6. EmbeddingGemma 2 (.litertlm under <root>/embedding/ or <root>/)
+        val embeddingModel = findEmbeddingModel(roots)
+
         return ModelInventory(
             rootDir = primaryRoot,
             llmModelFile = llmFile,
@@ -135,7 +140,8 @@ object ModelPaths {
             ttsVoicesFile = ttsVoices,
             ttsDataDir = ttsDataDir,
             ttsLexiconFile = ttsLexicon,
-            irodoriModelFile = irodoriModel
+            irodoriModelFile = irodoriModel,
+            embeddingModelFile = embeddingModel
         )
     }
 
@@ -194,6 +200,29 @@ object ModelPaths {
             }
         }
         return TtsTuple(TtsBackendKind.NONE, null, null, null, null, null)
+    }
+
+    private fun findEmbeddingModel(roots: List<File>): File? {
+        for (root in roots) {
+            val embDir = File(root, "embedding")
+            embDir.listFiles()
+                ?.filter { it.isFile && it.name.endsWith(".litertlm", ignoreCase = true) }
+                ?.sortedBy { it.name.lowercase() }
+                ?.firstOrNull()
+                ?.let { return it }
+            for (dir in listOf(root, File(root, "llm"))) {
+                dir.listFiles()
+                    ?.filter {
+                        it.isFile &&
+                            it.name.endsWith(".litertlm", ignoreCase = true) &&
+                            it.name.contains("embedding", ignoreCase = true)
+                    }
+                    ?.sortedBy { it.name.lowercase() }
+                    ?.firstOrNull()
+                    ?.let { return it }
+            }
+        }
+        return null
     }
 
     private fun findIrodoriModel(roots: List<File>): File? {

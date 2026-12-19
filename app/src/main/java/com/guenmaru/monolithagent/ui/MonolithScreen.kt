@@ -272,6 +272,8 @@ private fun MonolithScreenContent(
             onSelectThemeMode = { viewModel.setThemeMode(it) },
             onSelectContextTokens = { viewModel.setMaxContextTokens(it) },
             onToggleAutoCompact = { viewModel.setAutoCompactEnabled(it) },
+            onToggleLocalRag = { viewModel.setLocalRagEnabled(it) },
+            onRebuildRagIndex = { viewModel.syncRagIndex(forceRebuild = true) },
             onSelectTtsEngineMode = { viewModel.setTtsEngineMode(it) },
             onSelectSpeakerId = { viewModel.setTtsSpeakerId(it) },
             onSelectIrodoriVoice = { viewModel.setIrodoriVoice(it) },

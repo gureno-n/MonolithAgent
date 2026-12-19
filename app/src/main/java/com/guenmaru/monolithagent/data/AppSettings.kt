@@ -99,6 +99,7 @@ data class AppSettingsData(
     val autoCompactEnabled: Boolean = true,
     val resourceLimitMode: ResourceLimitMode = ResourceLimitMode.AUTO,
     val visionEnabled: Boolean = false,
+    val localRagEnabled: Boolean = true,
     val memoryFolderPath: String = AppSettingsRepository.DEFAULT_MEMORY_FOLDER_PATH,
     val skillsFolderPath: String = AppSettingsRepository.DEFAULT_SKILLS_FOLDER_PATH,
     val modelsFolderPath: String = AppSettingsRepository.DEFAULT_MODELS_FOLDER_PATH,
@@ -181,6 +182,7 @@ class AppSettingsRepository(context: Context) {
             autoCompactEnabled = prefs.getBoolean(KEY_AUTO_COMPACT_ENABLED, true),
             resourceLimitMode = resLimit,
             visionEnabled = prefs.getBoolean(KEY_VISION_ENABLED, false),
+            localRagEnabled = prefs.getBoolean(KEY_LOCAL_RAG_ENABLED, true),
             memoryFolderPath = savedMemoryPath,
             skillsFolderPath = savedSkillsPath,
             modelsFolderPath = savedModelsPath,
@@ -199,6 +201,10 @@ class AppSettingsRepository(context: Context) {
 
     fun saveVisionEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_VISION_ENABLED, enabled).apply()
+    }
+
+    fun saveLocalRagEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_LOCAL_RAG_ENABLED, enabled).apply()
     }
 
     fun saveSelectedModelId(modelId: String) {
@@ -301,6 +307,7 @@ class AppSettingsRepository(context: Context) {
         private const val KEY_AUTO_COMPACT_ENABLED = "auto_compact_enabled"
         private const val KEY_RESOURCE_LIMIT_MODE = "resource_limit_mode"
         private const val KEY_VISION_ENABLED = "vision_enabled"
+        private const val KEY_LOCAL_RAG_ENABLED = "local_rag_enabled"
         private const val KEY_MEMORY_FOLDER_PATH = "memory_folder_path"
         private const val KEY_SKILLS_FOLDER_PATH = "skills_folder_path"
         private const val KEY_MODELS_FOLDER_PATH = "models_folder_path"

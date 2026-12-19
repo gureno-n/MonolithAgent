@@ -1,8 +1,11 @@
 package com.guenmaru.monolithagent.ui
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import android.os.Environment
@@ -81,6 +84,7 @@ import com.guenmaru.monolithagent.data.LlmProvider
 import com.guenmaru.monolithagent.data.ToolCatalog
 import com.guenmaru.monolithagent.audio.IrodoriTtsEngine
 import com.guenmaru.monolithagent.data.TtsEngineMode
+import com.guenmaru.monolithagent.schedule.ScheduleManager
 import com.guenmaru.monolithagent.schedule.ScheduledTask
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -94,6 +98,8 @@ fun SettingsScreen(
     onSelectThemeMode: (AppThemeMode) -> Unit,
     onSelectContextTokens: (Int) -> Unit,
     onToggleAutoCompact: (Boolean) -> Unit,
+    onToggleLocalRag: (Boolean) -> Unit,
+    onRebuildRagIndex: () -> Unit,
     onSelectTtsEngineMode: (TtsEngineMode) -> Unit,
     onSelectSpeakerId: (Int) -> Unit,
     onSelectIrodoriVoice: (String) -> Unit,
@@ -691,6 +697,57 @@ fun SettingsScreen(
                     }
                 }
 
+                // 5.5 Local RAG (EmbeddingGemma 2)
+                SettingsSectionCard(title = "ローカルRAG") {
+                    val embReady = state.inventory?.isEmbeddingReady == true
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (embReady) "EmbeddingGemma 2: OK" else "未配置",
+                                color = if (embReady) colors.accentSecondary else colors.textSecondary,
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "${state.ragFileCount}ファイル · ${state.ragChunkCount}チャンク",
+                                color = colors.textSecondary,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onRebuildRagIndex,
+                            enabled = embReady && !state.isRagIndexing,
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            if (state.isRagIndexing) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp,
+                                    color = colors.accentPrimary
+                                )
+                            } else {
+                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(15.dp), tint = colors.accentPrimary)
+                            }
+                            Spacer(Modifier.width(4.dp))
+                            Text("再構築", color = colors.textPrimary, fontSize = 11.sp)
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Switch(
+                            checked = state.localRagEnabled,
+                            onCheckedChange = onToggleLocalRag,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = colors.bg,
+                                checkedTrackColor = colors.accentSecondary
+                            )
+                        )
+                    }
+                }
+
                 // 6. Periodic Tasks
                 SettingsSectionCard(title = "定期実行 (${state.scheduledTasks.size})") {
                     Row(
@@ -718,6 +775,19 @@ fun SettingsScreen(
                                 Text("通知", color = colors.textSecondary, fontSize = 11.sp)
                             }
                         }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !ScheduleManager.canScheduleExactAlarms(context)) {
+                            OutlinedButton(
+                                onClick = {
+                                    val intent = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
+                                        data = Uri.parse("package:${context.packageName}")
+                                    }
+                                    runCatching { context.startActivity(intent) }
+                                },
+                                shape = RoundedCornerShape(8.dp)
+                            ) {
+                                Text("アラーム", color = colors.accentWarn, fontSize = 11.sp)
+                            }
+                        }
                     }
 
                     if (state.scheduledTasks.isNotEmpty()) {
@@ -739,7 +809,7 @@ fun SettingsScreen(
                 SettingsSectionCard(title = "システム") {
                     val inv = state.inventory
                     Text(
-                        text = "LLM:${if (inv?.isLlmReady == true) "OK" else "-"}  VAD:${if (inv?.isVadReady == true) "OK" else "-"}  STT:${if (inv?.isSttReady == true) "OK" else "-"}  TTS:${if (state.androidTtsReady) "OK" else "-"}",
+                        text = "LLM:${if (inv?.isLlmReady == true) "OK" else "-"}  RAG:${if (inv?.isEmbeddingReady == true) "OK" else "-"}  VAD:${if (inv?.isVadReady == true) "OK" else "-"}  STT:${if (inv?.isSttReady == true) "OK" else "-"}  TTS:${if (state.androidTtsReady) "OK" else "-"}",
                         color = colors.textSecondary,
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace
@@ -1000,9 +1070,11 @@ private fun ScheduleTaskRow(
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(task.name, color = colors.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                val nextStr = if (task.enabled && task.nextRunAtMs > 0L) " · 次:${fmt.format(Date(task.nextRunAtMs))}" else ""
                 Text(
                     text = "${formatInterval(task.intervalMinutes)} · ${task.lastStatus}" +
-                        if (task.lastRunAtMs > 0L) " (${fmt.format(Date(task.lastRunAtMs))})" else "",
+                        (if (task.lastRunAtMs > 0L) " (${fmt.format(Date(task.lastRunAtMs))})" else "") +
+                        nextStr,
                     color = colors.textSecondary,
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace

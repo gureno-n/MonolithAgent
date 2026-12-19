@@ -37,6 +37,7 @@ import com.guenmaru.monolithagent.model.MessageRole
 import com.guenmaru.monolithagent.model.ModelInventory
 import com.guenmaru.monolithagent.model.ModelPaths
 import com.guenmaru.monolithagent.model.PendingAttachment
+import com.guenmaru.monolithagent.rag.LocalRagManager
 import com.guenmaru.monolithagent.schedule.ScheduleManager
 import com.guenmaru.monolithagent.schedule.ScheduleRepository
 import com.guenmaru.monolithagent.schedule.ScheduledTask
@@ -104,6 +105,10 @@ data class MonolithUiState(
     val autoCompactEnabled: Boolean = true,
     val resourceLimitMode: ResourceLimitMode = ResourceLimitMode.AUTO,
     val visionEnabled: Boolean = false,
+    val localRagEnabled: Boolean = true,
+    val ragFileCount: Int = 0,
+    val ragChunkCount: Int = 0,
+    val isRagIndexing: Boolean = false,
     val isAppInBackground: Boolean = false,
     val profiler: ProfilerSnapshot = ProfilerSnapshot(),
     val showProfilerDialog: Boolean = false,
@@ -161,6 +166,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             autoCompactEnabled = initialSettings.autoCompactEnabled,
             resourceLimitMode = initialSettings.resourceLimitMode,
             visionEnabled = initialSettings.visionEnabled,
+            localRagEnabled = initialSettings.localRagEnabled,
             memoryFolderPath = initialSettings.memoryFolderPath,
             skillsFolderPath = initialSettings.skillsFolderPath,
             modelsFolderPath = initialSettings.modelsFolderPath,
@@ -214,6 +220,8 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
     private val llmManager = LiteRtLmEngineManager(application) { log -> appendToolLog(log) }
 
     private val remoteLlmClient = RemoteLlmClient(application) { log -> appendToolLog(log) }
+
+    private val ragManager = LocalRagManager(application)
 
     private fun buildModelOptions(inv: ModelInventory?, discovered: List<String>): List<LlmModelOption> {
         val list = mutableListOf<LlmModelOption>()
@@ -324,6 +332,17 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(irodoriVoiceOptions = irodoriTts.listVoiceOptions()) }
         loadSavedSessionsAndBoot()
         refreshProfilerMetrics()
+        viewModelScope.launch(Dispatchers.IO) {
+            ScheduleManager.rescheduleAll(getApplication())
+            val ragStats = ragManager.getStats()
+            _uiState.update {
+                it.copy(
+                    scheduledTasks = scheduleRepo.loadAll(),
+                    ragFileCount = ragStats.fileCount,
+                    ragChunkCount = ragStats.chunkCount
+                )
+            }
+        }
     }
 
     private fun loadSavedSessionsAndBoot() {
@@ -1043,6 +1062,59 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    // ---- Local RAG (EmbeddingGemma 2) ----
+    fun setLocalRagEnabled(enabled: Boolean) {
+        settingsRepo.saveLocalRagEnabled(enabled)
+        _uiState.update { it.copy(localRagEnabled = enabled) }
+        if (enabled) {
+            syncRagIndex(forceRebuild = false)
+        } else {
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { ragManager.releaseEngine() }
+            }
+        }
+    }
+
+    fun syncRagIndex(forceRebuild: Boolean = false) {
+        val state = _uiState.value
+        val embFile = state.inventory?.embeddingModelFile
+        if (embFile == null || !embFile.exists()) {
+            if (forceRebuild) {
+                _uiState.update { it.copy(statusBanner = "EmbeddingGemma 2モデルが未配置です") }
+            }
+            return
+        }
+        if (state.isRagIndexing) return
+        _uiState.update { it.copy(isRagIndexing = true) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = ragManager.syncIndex(
+                modelFile = embFile,
+                folderPaths = listOf(state.memoryFolderPath, state.archiveFolderPath),
+                forceRebuild = forceRebuild
+            )
+            res.onSuccess { stats ->
+                _uiState.update {
+                    it.copy(
+                        isRagIndexing = false,
+                        ragFileCount = stats.fileCount,
+                        ragChunkCount = stats.chunkCount,
+                        statusBanner = if (forceRebuild) "RAGインデックス更新: ${stats.fileCount}ファイル / ${stats.chunkCount}チャンク" else it.statusBanner
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isRagIndexing = false,
+                        statusBanner = if (forceRebuild) "RAGエラー: ${err.message}" else it.statusBanner
+                    )
+                }
+            }
+            if (_uiState.value.isAppInBackground) {
+                runCatching { ragManager.releaseEngine() }
+            }
+        }
+    }
+
     // ---- Scheduled Tasks ----
     fun addScheduledTask(name: String, prompt: String, intervalMinutes: Long) {
         val cleanPrompt = prompt.trim()
@@ -1069,7 +1141,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { state ->
             val mergedSessions = listOf(schedSession) + state.sessions.filterNot { it.id == schedSession.id }
             state.copy(
-                scheduledTasks = updated,
+                scheduledTasks = scheduleRepo.loadAll(),
                 sessions = mergedSessions,
                 statusBanner = "定期タスクと専用チャットを追加しました"
             )
@@ -1098,7 +1170,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         }
         _uiState.update { state ->
             state.copy(
-                scheduledTasks = updated,
+                scheduledTasks = scheduleRepo.loadAll(),
                 sessions = updatedSessions,
                 activeSessionTitle = if (state.activeSessionId == dedicatedId) cleanName.take(32) else state.activeSessionTitle,
                 statusBanner = "定期タスクを更新しました"
@@ -1112,7 +1184,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         }
         scheduleRepo.saveAll(updated)
         updated.firstOrNull { it.id == taskId }?.let { ScheduleManager.syncTask(getApplication(), it) }
-        _uiState.update { it.copy(scheduledTasks = updated) }
+        _uiState.update { it.copy(scheduledTasks = scheduleRepo.loadAll()) }
     }
 
     fun deleteScheduledTask(taskId: String) {
@@ -1147,7 +1219,11 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             val targetTokens = stateSnap.maxContextTokens.coerceAtMost(16384)
             _uiState.update { it.copy(isInitializing = true, statusBanner = "端末内モデルを確認中...") }
             val inv = ModelPaths.scan(getApplication())
-            _uiState.update { it.copy(inventory = inv, availableModels = buildModelOptions(inv, it.discoveredRemoteModels)) }
+            val ragStats = ragManager.getStats()
+            _uiState.update { it.copy(inventory = inv, availableModels = buildModelOptions(inv, it.discoveredRemoteModels), ragFileCount = ragStats.fileCount, ragChunkCount = ragStats.chunkCount) }
+            if (stateSnap.localRagEnabled && inv.isEmbeddingReady) {
+                syncRagIndex(forceRebuild = false)
+            }
 
             var llmOk = false
             var backend = "NONE"
@@ -1716,6 +1792,32 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 }
             }
 
+            val effectivePrompt = if (stateNow.localRagEnabled && displayUserText.length >= 2) {
+                val embFile = stateNow.inventory?.embeddingModelFile
+                if (embFile != null && embFile.exists()) {
+                    val ragRes = runCatching {
+                        ragManager.retrieveContext(
+                            modelFile = embFile,
+                            query = displayUserText,
+                            folderPaths = listOf(stateNow.memoryFolderPath, stateNow.archiveFolderPath),
+                            topK = if (selectedOpt.provider == LlmProvider.REMOTE) 4 else 3,
+                            minScore = 0.36f,
+                            maxTotalChars = if (selectedOpt.provider == LlmProvider.REMOTE) 2200 else 1400
+                        )
+                    }.getOrNull()
+                    if (ragRes != null && ragRes.hitCount > 0 && ragRes.contextBlock.isNotBlank()) {
+                        appendToolLog("RAG: ${ragRes.hitCount}件 (${ragRes.topFiles.joinToString(", ")})")
+                        "${ragRes.contextBlock}\n\n【ユーザー入力】\n$llmPrompt"
+                    } else {
+                        llmPrompt
+                    }
+                } else {
+                    llmPrompt
+                }
+            } else {
+                llmPrompt
+            }
+
             val result = if (selectedOpt.provider == LlmProvider.REMOTE) {
                 remoteLlmClient.streamReply(
                     baseUrl = stateNow.remoteBaseUrl,
@@ -1726,7 +1828,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     skillsFolderPath = stateNow.skillsFolderPath,
                     compactedSummary = combinedCompacted,
                     history = priorHistory,
-                    userText = llmPrompt,
+                    userText = effectivePrompt,
                     mode = if (voiceController.isRunning) InteractionMode.VOICE else mode,
                     maxContextTokens = stateNow.maxContextTokens,
                     enabledToolIds = stateNow.enabledToolIds,
@@ -1755,7 +1857,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     llmManager.loadedSessionId = targetSessionId
                 }
                 llmManager.streamReply(
-                    userText = llmPrompt,
+                    userText = effectivePrompt,
                     mode = if (voiceController.isRunning) InteractionMode.VOICE else mode,
                     imageFilePath = imagePathForLlm,
                     autoCompactEnabled = stateNow.autoCompactEnabled,
@@ -2308,10 +2410,11 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
     fun releaseVoiceEngineIfIdle() {
         val state = _uiState.value
         if (!state.isVoiceModeActive && !state.isDictating && !voiceController.isRunning && !voiceController.isDictating) {
-            if (voiceEngine.isVadReady || voiceEngine.isSttReady || voiceEngine.isTtsReady || irodoriTts.isRunning) {
+            if (voiceEngine.isVadReady || voiceEngine.isSttReady || voiceEngine.isTtsReady || irodoriTts.isRunning || ragManager.isEngineLoaded) {
                 viewModelScope.launch(Dispatchers.IO) {
                     runCatching { voiceEngine.release() }
                     runCatching { irodoriTts.release() }
+                    if (!_uiState.value.isRagIndexing) runCatching { ragManager.releaseEngine() }
                 }
             }
         }
@@ -2325,6 +2428,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         irodoriTts.release()
         voiceEngine.release()
         viewModelScope.launch { llmManager.close() }
+        viewModelScope.launch { ragManager.close() }
         super.onCleared()
     }
 }

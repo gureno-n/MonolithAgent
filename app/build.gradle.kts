@@ -14,8 +14,8 @@ android {
         applicationId = "com.guenmaru.monolithagent"
         minSdk = 26
         targetSdk = 35
-        versionCode = 55
-        versionName = "0.10.21"
+        versionCode = 56
+        versionName = "0.10.22"
 
         ndk {
             // Galaxy S26 Ultra & modern Android devices (64-bit ARM)
@@ -60,8 +60,8 @@ kotlin {
 }
 
 dependencies {
-    // 1. On-device LLM inference (LiteRT-LM Android SDK)
-    implementation("com.google.ai.edge.litertlm:litertlm-android:0.20.1")
+    // 1. On-device LLM & Embedding inference (LiteRT-LM Android SDK)
+    implementation("com.google.ai.edge.litertlm:litertlm-android:0.21.0")
 
     // 2. On-device VAD + STT + TTS (sherpa-onnx prebuilt AAR)
     implementation(files("libs/sherpa-onnx-1.13.8.aar"))
