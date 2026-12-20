@@ -477,6 +477,15 @@ class LocalRagManager(context: Context) {
     }
 
     companion object {
+        @Volatile
+        private var sharedInstance: LocalRagManager? = null
+
+        fun getShared(context: Context): LocalRagManager {
+            return sharedInstance ?: synchronized(this) {
+                sharedInstance ?: LocalRagManager(context.applicationContext).also { sharedInstance = it }
+            }
+        }
+
         private const val CHUNK_SIZE_CHARS = 700
         private const val CHUNK_OVERLAP_CHARS = 120
         private const val MIN_CHUNK_CHARS = 20

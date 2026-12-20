@@ -130,6 +130,7 @@ import com.guenmaru.monolithagent.R
 import com.guenmaru.monolithagent.audio.VoiceState
 import com.guenmaru.monolithagent.data.LlmModelOption
 import com.guenmaru.monolithagent.data.LlmProvider
+import com.guenmaru.monolithagent.data.LocalRagMode
 import com.guenmaru.monolithagent.data.ResourceLimitMode
 import com.guenmaru.monolithagent.data.ToolCatalog
 import com.guenmaru.monolithagent.data.TtsEngineMode
@@ -272,7 +273,7 @@ private fun MonolithScreenContent(
             onSelectThemeMode = { viewModel.setThemeMode(it) },
             onSelectContextTokens = { viewModel.setMaxContextTokens(it) },
             onToggleAutoCompact = { viewModel.setAutoCompactEnabled(it) },
-            onToggleLocalRag = { viewModel.setLocalRagEnabled(it) },
+            onSelectLocalRagMode = { viewModel.setLocalRagMode(it) },
             onRebuildRagIndex = { viewModel.syncRagIndex(forceRebuild = true) },
             onSelectTtsEngineMode = { viewModel.setTtsEngineMode(it) },
             onSelectSpeakerId = { viewModel.setTtsSpeakerId(it) },
@@ -415,6 +416,15 @@ private fun MonolithScreenContent(
                         onClick = {
                             if (!state.isGenerating && !state.isInitializing) {
                                 viewModel.setVisionEnabled(!state.visionEnabled)
+                            }
+                        }
+                    )
+                    StatusBadge(
+                        label = "RAG:${state.localRagMode.label}",
+                        ok = (state.inventory?.isEmbeddingReady == true) && state.localRagMode != LocalRagMode.OFF,
+                        onClick = {
+                            if (!state.isGenerating && !state.isInitializing) {
+                                viewModel.cycleLocalRagMode()
                             }
                         }
                     )

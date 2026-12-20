@@ -24,6 +24,7 @@ import com.guenmaru.monolithagent.data.AppSettingsRepository
 import com.guenmaru.monolithagent.data.AppThemeMode
 import com.guenmaru.monolithagent.data.LlmModelOption
 import com.guenmaru.monolithagent.data.LlmProvider
+import com.guenmaru.monolithagent.data.LocalRagMode
 import com.guenmaru.monolithagent.data.ResourceLimitMode
 import com.guenmaru.monolithagent.data.SessionRepository
 import com.guenmaru.monolithagent.data.ToolCatalog
@@ -105,7 +106,7 @@ data class MonolithUiState(
     val autoCompactEnabled: Boolean = true,
     val resourceLimitMode: ResourceLimitMode = ResourceLimitMode.AUTO,
     val visionEnabled: Boolean = false,
-    val localRagEnabled: Boolean = true,
+    val localRagMode: LocalRagMode = LocalRagMode.AUTO,
     val ragFileCount: Int = 0,
     val ragChunkCount: Int = 0,
     val isRagIndexing: Boolean = false,
@@ -166,7 +167,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             autoCompactEnabled = initialSettings.autoCompactEnabled,
             resourceLimitMode = initialSettings.resourceLimitMode,
             visionEnabled = initialSettings.visionEnabled,
-            localRagEnabled = initialSettings.localRagEnabled,
+            localRagMode = initialSettings.localRagMode,
             memoryFolderPath = initialSettings.memoryFolderPath,
             skillsFolderPath = initialSettings.skillsFolderPath,
             modelsFolderPath = initialSettings.modelsFolderPath,
@@ -221,7 +222,12 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
 
     private val remoteLlmClient = RemoteLlmClient(application) { log -> appendToolLog(log) }
 
-    private val ragManager = LocalRagManager(application)
+    private val ragManager = LocalRagManager.getShared(application)
+
+    private fun effectiveToolIds(state: MonolithUiState): Set<String> {
+        val ragToolActive = state.localRagMode == LocalRagMode.AUTO && state.inventory?.isEmbeddingReady == true
+        return if (ragToolActive) state.enabledToolIds + "searchMemory" else state.enabledToolIds - "searchMemory"
+    }
 
     private fun buildModelOptions(inv: ModelInventory?, discovered: List<String>): List<LlmModelOption> {
         val list = mutableListOf<LlmModelOption>()
@@ -1053,7 +1059,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 llmManager.resetConversation(
                 history = state.messages.drop(state.compactedCount.coerceIn(0, state.messages.size)),
                 systemPrompt = state.systemPrompt,
-                enabledToolIds = state.enabledToolIds,
+                enabledToolIds = effectiveToolIds(state),
                 memoryFolderPath = state.memoryFolderPath,
                 skillsFolderPath = state.skillsFolderPath,
                 compactedSummary = buildCombinedCompactedContext(state.compactedSummary, state.compactedBlocks)
@@ -1063,16 +1069,35 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
     }
 
     // ---- Local RAG (EmbeddingGemma 2) ----
-    fun setLocalRagEnabled(enabled: Boolean) {
-        settingsRepo.saveLocalRagEnabled(enabled)
-        _uiState.update { it.copy(localRagEnabled = enabled) }
-        if (enabled) {
-            syncRagIndex(forceRebuild = false)
-        } else {
+    fun setLocalRagMode(mode: LocalRagMode) {
+        val prev = _uiState.value.localRagMode
+        if (prev == mode) return
+        settingsRepo.saveLocalRagMode(mode)
+        _uiState.update {
+            it.copy(
+                localRagMode = mode,
+                statusBanner = "ローカルRAG: ${mode.label}"
+            )
+        }
+        if (mode == LocalRagMode.OFF) {
             viewModelScope.launch(Dispatchers.IO) {
                 runCatching { ragManager.releaseEngine() }
             }
+        } else {
+            syncRagIndex(forceRebuild = false)
         }
+        if (prev == LocalRagMode.AUTO || mode == LocalRagMode.AUTO) {
+            applyConversationSettings()
+        }
+    }
+
+    fun cycleLocalRagMode() {
+        val next = when (_uiState.value.localRagMode) {
+            LocalRagMode.AUTO -> LocalRagMode.ON
+            LocalRagMode.ON -> LocalRagMode.OFF
+            LocalRagMode.OFF -> LocalRagMode.AUTO
+        }
+        setLocalRagMode(next)
     }
 
     fun syncRagIndex(forceRebuild: Boolean = false) {
@@ -1221,7 +1246,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             val inv = ModelPaths.scan(getApplication())
             val ragStats = ragManager.getStats()
             _uiState.update { it.copy(inventory = inv, availableModels = buildModelOptions(inv, it.discoveredRemoteModels), ragFileCount = ragStats.fileCount, ragChunkCount = ragStats.chunkCount) }
-            if (stateSnap.localRagEnabled && inv.isEmbeddingReady) {
+            if (stateSnap.localRagMode != LocalRagMode.OFF && inv.isEmbeddingReady) {
                 syncRagIndex(forceRebuild = false)
             }
 
@@ -1252,7 +1277,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     enableVision = stateSnap.visionEnabled,
                     maxNumTokens = targetTokens,
                     systemPrompt = stateSnap.systemPrompt,
-                    enabledToolIds = stateSnap.enabledToolIds,
+                    enabledToolIds = effectiveToolIds(_uiState.value),
                     memoryFolderPath = stateSnap.memoryFolderPath,
                     skillsFolderPath = stateSnap.skillsFolderPath,
                     initialHistory = stateSnap.messages.drop(stateSnap.compactedCount.coerceIn(0, stateSnap.messages.size)),
@@ -1323,7 +1348,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     llmManager.resetConversation(
                         history = emptyList(),
                         systemPrompt = _uiState.value.systemPrompt,
-                        enabledToolIds = _uiState.value.enabledToolIds
+                        enabledToolIds = effectiveToolIds(_uiState.value)
                     )
                     llmManager.loadedSessionId = fresh.id
                 }
@@ -1355,7 +1380,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     llmManager.resetConversation(
                         history = latestTarget.messages.drop(latestTarget.compactedCount.coerceIn(0, latestTarget.messages.size)),
                         systemPrompt = _uiState.value.systemPrompt,
-                        enabledToolIds = _uiState.value.enabledToolIds,
+                        enabledToolIds = effectiveToolIds(_uiState.value),
                         memoryFolderPath = _uiState.value.memoryFolderPath,
                         skillsFolderPath = _uiState.value.skillsFolderPath,
                         compactedSummary = buildCombinedCompactedContext(latestTarget.compactedSummary, latestTarget.compactedBlocks)
@@ -1386,7 +1411,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     )
                 }
                 if (llmManager.isReady) {
-                    runCatching { llmManager.resetConversation(emptyList(), _uiState.value.systemPrompt, _uiState.value.enabledToolIds) }
+                    runCatching { llmManager.resetConversation(emptyList(), _uiState.value.systemPrompt, effectiveToolIds(_uiState.value)) }
                 }
             } else if (wasActive) {
                 val next = remaining.first()
@@ -1408,7 +1433,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                         llmManager.resetConversation(
                             history = next.messages.drop(next.compactedCount.coerceIn(0, next.messages.size)),
                             systemPrompt = _uiState.value.systemPrompt,
-                            enabledToolIds = _uiState.value.enabledToolIds,
+                            enabledToolIds = effectiveToolIds(_uiState.value),
                             memoryFolderPath = _uiState.value.memoryFolderPath,
                         skillsFolderPath = _uiState.value.skillsFolderPath,
                             compactedSummary = buildCombinedCompactedContext(next.compactedSummary, next.compactedBlocks)
@@ -1475,7 +1500,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     llmManager.resetConversation(
                         history = preceding.drop(nextCompactedCount),
                         systemPrompt = _uiState.value.systemPrompt,
-                        enabledToolIds = _uiState.value.enabledToolIds,
+                        enabledToolIds = effectiveToolIds(_uiState.value),
                         memoryFolderPath = _uiState.value.memoryFolderPath,
                         skillsFolderPath = _uiState.value.skillsFolderPath,
                         compactedSummary = buildCombinedCompactedContext(nextSummary, nextBlocks)
@@ -1792,7 +1817,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 }
             }
 
-            val effectivePrompt = if (stateNow.localRagEnabled && displayUserText.length >= 2) {
+            val effectivePrompt = if (stateNow.localRagMode == LocalRagMode.ON && displayUserText.length >= 2) {
                 val embFile = stateNow.inventory?.embeddingModelFile
                 if (embFile != null && embFile.exists()) {
                     val ragRes = runCatching {
@@ -1831,7 +1856,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     userText = effectivePrompt,
                     mode = if (voiceController.isRunning) InteractionMode.VOICE else mode,
                     maxContextTokens = stateNow.maxContextTokens,
-                    enabledToolIds = stateNow.enabledToolIds,
+                    enabledToolIds = effectiveToolIds(stateNow),
                     imageFilePath = imagePathForLlm,
                     autoCompactEnabled = stateNow.autoCompactEnabled,
                     onStatusChanged = { st ->
@@ -1848,7 +1873,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     llmManager.resetConversation(
                         history = priorHistory,
                         systemPrompt = stateNow.systemPrompt,
-                        enabledToolIds = stateNow.enabledToolIds,
+                        enabledToolIds = effectiveToolIds(stateNow),
                         memoryFolderPath = stateNow.memoryFolderPath,
                     skillsFolderPath = stateNow.skillsFolderPath,
                         compactedSummary = combinedCompacted,
@@ -2153,7 +2178,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                         llmManager.resetConversation(
                             history = remainingTail,
                             systemPrompt = _uiState.value.systemPrompt,
-                            enabledToolIds = _uiState.value.enabledToolIds,
+                            enabledToolIds = effectiveToolIds(_uiState.value),
                             memoryFolderPath = _uiState.value.memoryFolderPath,
                         skillsFolderPath = _uiState.value.skillsFolderPath,
                             compactedSummary = combined

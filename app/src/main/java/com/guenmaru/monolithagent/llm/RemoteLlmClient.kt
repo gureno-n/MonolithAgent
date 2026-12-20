@@ -903,6 +903,7 @@ class RemoteLlmClient(
             "openUrl" -> core.openUrl(args.optString("url"))
             "runShell" -> core.runShell(args.optString("command"))
             "runTermuxCommand" -> core.runTermuxCommand(args.optString("commandPath"), args.optString("argumentsCsv"))
+            "searchMemory" -> core.searchMemory(args.optString("query"), args.optInt("topK", args.optInt("top_k", 4)))
             else -> mapOf("status" to "error", "message" to "Unknown tool: $name")
         }
     }
@@ -945,6 +946,7 @@ class RemoteLlmClient(
         addTool("openUrl", "Open https URL in Android browser.", JSONObject().put("url", prop("string", "https URL")), listOf("url"))
         addTool("runShell", "Run shell command (/system/bin/sh) in /storage/emulated/0.", JSONObject().put("command", prop("string", "Shell command")), listOf("command"))
         addTool("runTermuxCommand", "Run command in Termux.", JSONObject().put("commandPath", prop("string", "Executable path")).put("argumentsCsv", prop("string", "CSV args")), listOf("commandPath"))
+        addTool("searchMemory", "Semantic search across user's saved local memory and archived logs (RAG). Call ONLY when personal notes, past conversations, projects, or saved preferences are needed.", JSONObject().put("query", prop("string", "Concise semantic search query")).put("topK", prop("integer", "Max chunks 1..6")), listOf("query"))
         return arr
     }
 

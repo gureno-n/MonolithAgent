@@ -81,6 +81,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.guenmaru.monolithagent.data.AppThemeMode
 import com.guenmaru.monolithagent.data.LlmProvider
+import com.guenmaru.monolithagent.data.LocalRagMode
 import com.guenmaru.monolithagent.data.ToolCatalog
 import com.guenmaru.monolithagent.audio.IrodoriTtsEngine
 import com.guenmaru.monolithagent.data.TtsEngineMode
@@ -98,7 +99,7 @@ fun SettingsScreen(
     onSelectThemeMode: (AppThemeMode) -> Unit,
     onSelectContextTokens: (Int) -> Unit,
     onToggleAutoCompact: (Boolean) -> Unit,
-    onToggleLocalRag: (Boolean) -> Unit,
+    onSelectLocalRagMode: (LocalRagMode) -> Unit,
     onRebuildRagIndex: () -> Unit,
     onSelectTtsEngineMode: (TtsEngineMode) -> Unit,
     onSelectSpeakerId: (Int) -> Unit,
@@ -716,35 +717,60 @@ fun SettingsScreen(
                                 text = "${state.ragFileCount}ファイル · ${state.ragChunkCount}チャンク",
                                 color = colors.textSecondary,
                                 fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1
                             )
                         }
-                        OutlinedButton(
+                        IconButton(
                             onClick = onRebuildRagIndex,
                             enabled = embReady && !state.isRagIndexing,
-                            shape = RoundedCornerShape(8.dp)
+                            modifier = Modifier.size(34.dp)
                         ) {
                             if (state.isRagIndexing) {
                                 CircularProgressIndicator(
-                                    modifier = Modifier.size(14.dp),
+                                    modifier = Modifier.size(16.dp),
                                     strokeWidth = 2.dp,
                                     color = colors.accentPrimary
                                 )
                             } else {
-                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(15.dp), tint = colors.accentPrimary)
+                                Icon(
+                                    Icons.Default.Refresh,
+                                    contentDescription = "再構築",
+                                    modifier = Modifier.size(18.dp),
+                                    tint = if (embReady) colors.accentPrimary else colors.textSecondary
+                                )
                             }
-                            Spacer(Modifier.width(4.dp))
-                            Text("再構築", color = colors.textPrimary, fontSize = 11.sp)
                         }
-                        Spacer(Modifier.width(8.dp))
-                        Switch(
-                            checked = state.localRagEnabled,
-                            onCheckedChange = onToggleLocalRag,
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = colors.bg,
-                                checkedTrackColor = colors.accentSecondary
-                            )
-                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        LocalRagMode.entries.forEach { mode ->
+                            val selected = state.localRagMode == mode
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (selected) colors.accentPrimary.copy(alpha = 0.22f) else colors.bg)
+                                    .border(
+                                        1.dp,
+                                        if (selected) colors.accentPrimary else colors.border,
+                                        RoundedCornerShape(8.dp)
+                                    )
+                                    .clickable { onSelectLocalRagMode(mode) }
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = mode.label,
+                                    color = if (selected) colors.accentPrimary else colors.textSecondary,
+                                    fontSize = 12.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                                )
+                            }
+                        }
                     }
                 }
 

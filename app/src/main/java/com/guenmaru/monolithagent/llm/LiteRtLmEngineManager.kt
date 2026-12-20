@@ -751,6 +751,11 @@ class LiteRtLmEngineManager(
                     argsObj.addProperty("maxResults", 5)
                 }
             }
+            "searchMemory" -> {
+                if (!argsObj.has("topK") && !argsObj.has("top_k")) {
+                    argsObj.addProperty("topK", 4)
+                }
+            }
             "writeTextFile" -> {
                 if (!argsObj.has("append")) {
                     argsObj.addProperty("append", false)

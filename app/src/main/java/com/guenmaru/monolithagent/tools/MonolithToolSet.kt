@@ -16,6 +16,10 @@ import android.os.Looper
 import com.google.ai.edge.litertlm.Tool
 import com.google.ai.edge.litertlm.ToolParam
 import com.google.ai.edge.litertlm.ToolSet
+import com.guenmaru.monolithagent.data.AppSettingsRepository
+import com.guenmaru.monolithagent.model.ModelPaths
+import com.guenmaru.monolithagent.rag.LocalRagManager
+import kotlinx.coroutines.runBlocking
 import android.util.Xml
 import org.json.JSONArray
 import org.xmlpull.v1.XmlPullParser
@@ -61,8 +65,17 @@ object MonolithToolRegistry {
         if ("openUrl" in enabledToolIds) result += OpenUrlTool(core)
         if ("runShell" in enabledToolIds) result += ShellTool(core)
         if ("runTermuxCommand" in enabledToolIds) result += TermuxTool(core)
+        if ("searchMemory" in enabledToolIds) result += SearchMemoryTool(core)
         return result
     }
+}
+
+class SearchMemoryTool(private val core: MonolithToolCore) : ToolSet {
+    @Tool(description = "Semantic search across the user's saved local memory and archived logs (EmbeddingGemma 2 RAG). Call ONLY when personal notes, past conversations, projects, or saved preferences are needed.")
+    fun searchMemory(
+        @ToolParam(description = "Concise semantic search query.") query: String,
+        @ToolParam(description = "Maximum number of relevant chunks to return (1 to 6, default 4).") topK: Int = 4
+    ): Map<String, Any> = core.searchMemory(query, topK)
 }
 
 class WebSearchTool(private val core: MonolithToolCore) : ToolSet {
@@ -225,6 +238,42 @@ class MonolithToolCore(
     }
 
     // ---- Web Search (Google News RSS for news/fresh queries + DuckDuckGo + Wikipedia JP) ----
+    fun searchMemory(query: String, topK: Int = 4): Map<String, Any> {
+        val q = query.trim()
+        if (q.isEmpty()) return mapOf("status" to "error", "message" to "Empty query")
+        val limit = topK.coerceIn(1, 6)
+        return try {
+            val inv = ModelPaths.scan(appContext)
+            val embFile = inv.embeddingModelFile
+            if (embFile == null || !embFile.exists()) {
+                onToolLog("searchMemory($q) -> 未配置")
+                return mapOf("status" to "error", "message" to "EmbeddingGemma 2 model not found")
+            }
+            val settings = AppSettingsRepository(appContext).load()
+            val rag = LocalRagManager.getShared(appContext)
+            val res = runBlocking {
+                rag.retrieveContext(
+                    modelFile = embFile,
+                    query = q,
+                    folderPaths = listOf(settings.memoryFolderPath, settings.archiveFolderPath),
+                    topK = limit,
+                    minScore = 0.34f,
+                    maxTotalChars = 2200
+                )
+            }
+            if (res.hitCount == 0 || res.contextBlock.isBlank()) {
+                onToolLog("searchMemory($q) -> 0件")
+                mapOf("status" to "ok", "hits" to 0, "message" to "No relevant memory found.")
+            } else {
+                onToolLog("searchMemory($q) -> ${res.hitCount}件 (${res.topFiles.joinToString(", ")})")
+                mapOf("status" to "ok", "hits" to res.hitCount, "files" to res.topFiles, "context" to res.contextBlock)
+            }
+        } catch (t: Throwable) {
+            onToolLog("searchMemory($q) -> ERR: ${t.message}")
+            mapOf("status" to "error", "message" to (t.message ?: "RAG search failed"))
+        }
+    }
+
     fun webSearch(query: String, maxResults: Int): Map<String, Any> {
         val q = query.trim()
         if (q.isEmpty()) return mapOf("status" to "error", "message" to "Empty query")
