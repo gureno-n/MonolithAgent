@@ -1079,7 +1079,10 @@ class RemoteLlmClient(
     }
 
     private fun coerceJsonScalar(raw: String): Any {
-        val v = raw.trim()
+        var v = raw.trim()
+        if (v.startsWith("<![CDATA[")) {
+            v = v.removePrefix("<![CDATA[").removeSuffix("]]>").trim()
+        }
         if (v.equals("true", ignoreCase = true)) return true
         if (v.equals("false", ignoreCase = true)) return false
         v.toLongOrNull()?.let { num ->

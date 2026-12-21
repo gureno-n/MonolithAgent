@@ -1972,6 +1972,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             val streamLock = Any()
             val pendingThoughtBuf = StringBuilder()
             val pendingTextBuf = StringBuilder()
+            val rawAssistantBuf = StringBuilder()
             var lastFlushMs = 0L
 
             fun flushStreamBuffers(force: Boolean = false) {
@@ -1987,11 +1988,15 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     pendingTextBuf.setLength(0)
                     lastFlushMs = now
                 }
+                if (textChunk.isNotEmpty()) {
+                    rawAssistantBuf.append(textChunk)
+                }
+                val sanitizedFullText = if (textChunk.isNotEmpty()) {
+                    sanitizeAssistantDisplayText(rawAssistantBuf.toString())
+                } else null
                 updateAssistantMessage(targetSessionId, assistantMsg.id) { msg ->
                     val nextThought = if (thoughtChunk.isNotEmpty()) msg.thought + thoughtChunk else msg.thought
-                    val nextText = if (textChunk.isNotEmpty()) {
-                        sanitizeAssistantDisplayText(msg.text + textChunk)
-                    } else msg.text
+                    val nextText = sanitizedFullText ?: msg.text
                     val nextStatus = when {
                         nextText.isNotBlank() -> ""
                         nextThought.isNotBlank() -> "Thinking..."
@@ -2131,8 +2136,9 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 }
             }.onSuccess {
                 updateAssistantMessage(targetSessionId, assistantMsg.id) { msg ->
+                    val finalRaw = if (rawAssistantBuf.isNotEmpty()) rawAssistantBuf.toString() else msg.text
                     msg.copy(
-                        text = sanitizeAssistantDisplayText(msg.text).trim(),
+                        text = sanitizeAssistantDisplayText(finalRaw).trim(),
                         isStreaming = false,
                         statusText = ""
                     )
@@ -2612,15 +2618,20 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         s = s.replace(Regex("<function=[A-Za-z0-9_]+>[\\s\\S]*?(?:</function>|$)"), "")
         s = s.replace(Regex("<invoke\\s+name=\"[A-Za-z0-9_]+\"[\\s\\S]*?(?:</invoke>|$)"), "")
         // Strip MiniCPM5 / MobiInfer stripped-token inline tool markup:
-        // e.g. ` name="webSearch"> name="maxResults">8 name="query">...` up to blank line or end
+        // e.g. ` name="webSearch"> name="maxResults">8 name="query">...` (including <![CDATA[...]]>)
         val toolAlt = ToolCatalog.all.joinToString("|") { Regex.escape(it.id) }
         s = s.replace(
-            Regex("(?:^|\\n)[ \\t]*name=\"(?:$toolAlt)\"\\s*>[\\s\\S]*?(?=\\n\\s*\\n|$)"),
+            Regex("[ \\t]*name=\"(?:$toolAlt)\"\\s*>[\\s\\S]*?(?=\\n\\s*\\n|$)"),
+            ""
+        )
+        // Also strip any stray parameter lines (e.g. `name="commandPath">...` or `="path">...`)
+        s = s.replace(
+            Regex("(?:^|\\n)[ \\t]*(?:name)?=\"[A-Za-z0-9_]+\"\\s*>[\\s\\S]*?(?=\\n\\s*\\n|$)"),
             ""
         )
         // Collapse excessive blank lines left after stripping
         s = s.replace(Regex("\\n{3,}"), "\n\n")
-        return s
+        return s.trimStart('\n', '\r')
     }
 
     private fun updateAssistantMessage(sessionId: String, id: String, transform: (ChatMessage) -> ChatMessage) {
