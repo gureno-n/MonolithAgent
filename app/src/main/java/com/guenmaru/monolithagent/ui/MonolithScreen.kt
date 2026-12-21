@@ -1532,9 +1532,7 @@ private fun QuickSetupDialog(
                                         if (firstForPreset != null) {
                                             onSelectModel(firstForPreset)
                                         }
-                                        if (!online) {
-                                            onRefreshRemoteModels(preset.id)
-                                        }
+                                        onRefreshRemoteModels(preset.id)
                                     }
                                     .padding(horizontal = 9.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,

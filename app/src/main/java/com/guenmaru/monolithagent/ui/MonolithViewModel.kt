@@ -790,7 +790,14 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         fetchRemoteModels()
     }
 
-    fun fetchRemoteModels(autoSelectPresetId: String? = null) {
+    @Volatile
+    private var lastAutoRemoteFetchMs: Long = 0L
+
+    fun fetchRemoteModels(autoSelectPresetId: String? = null, force: Boolean = true) {
+        val now = System.currentTimeMillis()
+        if (!force && (now - lastAutoRemoteFetchMs) < 3000L) return
+        if (!force && _uiState.value.isFetchingRemoteModels) return
+        lastAutoRemoteFetchMs = now
         val presetsSnap = _uiState.value.remotePresets.filter { it.baseUrl.isNotBlank() }
         if (presetsSnap.isEmpty()) {
             _uiState.update { it.copy(remoteConnected = false, presetConnected = emptyMap()) }
@@ -2447,6 +2454,8 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(isAppInBackground = inBackground) }
         if (inBackground) {
             releaseVoiceEngineIfIdle()
+        } else {
+            fetchRemoteModels(force = false)
         }
         refreshProfilerMetrics()
     }
@@ -2571,11 +2580,24 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
 
     fun setShowSetupDialog(show: Boolean) {
         _uiState.update { it.copy(showSetupDialog = show) }
+        if (show) {
+            fetchRemoteModels(force = false)
+            viewModelScope.launch(Dispatchers.IO) {
+                val inv = ModelPaths.scan(getApplication())
+                _uiState.update { state ->
+                    state.copy(
+                        inventory = inv,
+                        availableModels = buildModelOptions(inv, state.remotePresets, state.discoveredModelsByPreset)
+                    )
+                }
+            }
+        }
     }
 
     fun setShowSettingsScreen(show: Boolean) {
         if (show) {
             refreshSchedulesAndSessions()
+            fetchRemoteModels(force = false)
             _uiState.update { it.copy(irodoriVoiceOptions = irodoriTts.listVoiceOptions()) }
         }
         _uiState.update { it.copy(showSettingsScreen = show, showSetupDialog = false) }
