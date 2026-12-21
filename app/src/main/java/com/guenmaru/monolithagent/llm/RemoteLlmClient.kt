@@ -37,6 +37,124 @@ class RemoteLlmClient(
     private val activeConn = AtomicReference<HttpURLConnection?>(null)
     private val cancelRequested = AtomicBoolean(false)
 
+    private fun JSONObject.optNonNullString(key: String, fallback: String = ""): String {
+        return if (isNull(key)) fallback else optString(key, fallback)
+    }
+
+    /**
+     * Splits inline <think>...</think> blocks out of streamed content chunks
+     * so reasoning is routed to the collapsible Thinking drawer instead of the chat bubble.
+     */
+    private class ThinkStreamSplitter(
+        private val disableThinking: Boolean,
+        private val onThought: (String) -> Unit,
+        private val onText: (String) -> Unit
+    ) {
+        private var inThink = false
+        private var trimLeadingAfterThink = false
+        private val buf = StringBuilder()
+
+        fun feed(chunk: String) {
+            if (chunk.isEmpty()) return
+            buf.append(chunk)
+            drain(finalFlush = false)
+        }
+
+        fun flush() {
+            drain(finalFlush = true)
+        }
+
+        private fun drain(finalFlush: Boolean) {
+            while (buf.isNotEmpty()) {
+                if (inThink) {
+                    val closeIdx = buf.indexOf(CLOSE_TAG)
+                    if (closeIdx >= 0) {
+                        if (closeIdx > 0 && !disableThinking) {
+                            onThought(buf.substring(0, closeIdx))
+                        }
+                        buf.delete(0, closeIdx + CLOSE_TAG.length)
+                        inThink = false
+                        trimLeadingAfterThink = true
+                        continue
+                    }
+                    if (finalFlush) {
+                        if (!disableThinking) onThought(buf.toString())
+                        buf.clear()
+                        return
+                    }
+                    val keep = partialSuffixLen(buf, CLOSE_TAG)
+                    val emitLen = buf.length - keep
+                    if (emitLen > 0) {
+                        if (!disableThinking) onThought(buf.substring(0, emitLen))
+                        buf.delete(0, emitLen)
+                    }
+                    return
+                } else {
+                    if (trimLeadingAfterThink) {
+                        var drop = 0
+                        while (drop < buf.length && (buf[drop] == '\n' || buf[drop] == '\r' || buf[drop] == ' ')) {
+                            drop++
+                        }
+                        if (drop > 0) buf.delete(0, drop)
+                        if (buf.isEmpty()) return
+                        trimLeadingAfterThink = false
+                    }
+                    val openIdx = buf.indexOf(OPEN_TAG)
+                    if (openIdx >= 0) {
+                        if (openIdx > 0) {
+                            onText(buf.substring(0, openIdx))
+                        }
+                        buf.delete(0, openIdx + OPEN_TAG.length)
+                        inThink = true
+                        continue
+                    }
+                    val strayCloseIdx = buf.indexOf(CLOSE_TAG)
+                    if (strayCloseIdx >= 0) {
+                        if (strayCloseIdx > 0 && !disableThinking) {
+                            onThought(buf.substring(0, strayCloseIdx))
+                        }
+                        buf.delete(0, strayCloseIdx + CLOSE_TAG.length)
+                        trimLeadingAfterThink = true
+                        continue
+                    }
+                    if (finalFlush) {
+                        onText(buf.toString())
+                        buf.clear()
+                        return
+                    }
+                    val keep = maxOf(partialSuffixLen(buf, OPEN_TAG), partialSuffixLen(buf, CLOSE_TAG))
+                    val emitLen = buf.length - keep
+                    if (emitLen > 0) {
+                        onText(buf.substring(0, emitLen))
+                        buf.delete(0, emitLen)
+                    }
+                    return
+                }
+            }
+        }
+
+        private fun partialSuffixLen(sb: StringBuilder, tag: String): Int {
+            val maxCheck = minOf(sb.length, tag.length - 1)
+            for (len in maxCheck downTo 1) {
+                var match = true
+                val start = sb.length - len
+                for (i in 0 until len) {
+                    if (sb[start + i] != tag[i]) {
+                        match = false
+                        break
+                    }
+                }
+                if (match) return len
+            }
+            return 0
+        }
+
+        companion object {
+            private const val OPEN_TAG = "<think>"
+            private const val CLOSE_TAG = "</think>"
+        }
+    }
+
     fun cancelActiveRequest() {
         cancelRequested.set(true)
         val conn = activeConn.getAndSet(null) ?: return
@@ -76,7 +194,7 @@ class RemoteLlmClient(
             val arr = root.optJSONArray("models") ?: return emptyList()
             val out = mutableListOf<String>()
             for (i in 0 until arr.length()) {
-                val name = arr.optJSONObject(i)?.optString("name").orEmpty().trim()
+                val name = arr.optJSONObject(i)?.optNonNullString("name").orEmpty().trim()
                 if (name.isNotEmpty()) out += name
             }
             return out
@@ -96,7 +214,7 @@ class RemoteLlmClient(
             val out = mutableListOf<String>()
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
-                val id = obj.optString("id").ifBlank { obj.optString("name") }.trim()
+                val id = obj.optNonNullString("id").ifBlank { obj.optNonNullString("name") }.trim()
                 if (id.isNotEmpty()) out += id
             }
             return out
@@ -257,6 +375,14 @@ class RemoteLlmClient(
             val conn = openConn(endpoint, "POST", apiKey, connectMs = 10000, readMs = 120000)
             activeConn.set(conn)
             val assistantText = StringBuilder()
+            val thinkSplitter = ThinkStreamSplitter(
+                disableThinking = disableThinking,
+                onThought = onThoughtDelta,
+                onText = { clean ->
+                    assistantText.append(clean)
+                    onTextDelta(clean)
+                }
+            )
             val pendingToolCalls = mutableListOf<Pair<String, JSONObject>>()
             var retrySameRound = false
 
@@ -315,22 +441,21 @@ class RemoteLlmClient(
                             if (promptEval > 0) lastPromptTokens = promptEval
                             val msg = obj?.optJSONObject("message")
                             if (msg != null) {
-                                val think = msg.optString("thinking", "")
+                                val think = msg.optNonNullString("thinking", "")
                                 if (!disableThinking && think.isNotEmpty()) onThoughtDelta(think)
 
-                                val content = msg.optString("content", "")
+                                val content = msg.optNonNullString("content", "")
                                 if (content.isNotEmpty()) {
-                                    assistantText.append(content)
-                                    onTextDelta(content)
+                                    thinkSplitter.feed(content)
                                 }
 
                                 val tcs = msg.optJSONArray("tool_calls")
                                 if (tcs != null) {
                                     for (i in 0 until tcs.length()) {
                                         val fn = tcs.optJSONObject(i)?.optJSONObject("function") ?: continue
-                                        val name = fn.optString("name", "")
+                                        val name = fn.optNonNullString("name", "")
                                         val argsObj = fn.optJSONObject("arguments") ?: run {
-                                            val rawArgs = fn.optString("arguments", "{}")
+                                            val rawArgs = fn.optNonNullString("arguments", "{}")
                                             runCatching { JSONObject(rawArgs) }.getOrDefault(JSONObject())
                                         }
                                         if (name.isNotBlank()) pendingToolCalls += name to argsObj
@@ -340,6 +465,7 @@ class RemoteLlmClient(
                         }
                         line = reader.readLine()
                     }
+                    thinkSplitter.flush()
                 }
             } finally {
                 activeConn.compareAndSet(conn, null)
@@ -460,6 +586,14 @@ class RemoteLlmClient(
             val conn = openConn(endpoint, "POST", apiKey, connectMs = 10000, readMs = 120000)
             activeConn.set(conn)
             val assistantText = StringBuilder()
+            val thinkSplitter = ThinkStreamSplitter(
+                disableThinking = disableThinking,
+                onThought = onThoughtDelta,
+                onText = { clean ->
+                    assistantText.append(clean)
+                    onTextDelta(clean)
+                }
+            )
             val callBuilders = linkedMapOf<Int, Triple<StringBuilder, StringBuilder, StringBuilder>>() // id, name, args
 
             try {
@@ -487,14 +621,13 @@ class RemoteLlmClient(
                             if (usagePrompt > 0) lastPromptTokens = usagePrompt
                             val delta = obj?.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("delta")
                             if (delta != null) {
-                                val reasoning = delta.optString("reasoning_content", "")
-                                    .ifEmpty { delta.optString("reasoning", "") }
+                                val reasoning = delta.optNonNullString("reasoning_content", "")
+                                    .ifEmpty { delta.optNonNullString("reasoning", "") }
                                 if (!disableThinking && reasoning.isNotEmpty()) onThoughtDelta(reasoning)
 
-                                val content = delta.optString("content", "")
+                                val content = delta.optNonNullString("content", "")
                                 if (content.isNotEmpty()) {
-                                    assistantText.append(content)
-                                    onTextDelta(content)
+                                    thinkSplitter.feed(content)
                                 }
 
                                 val tcs = delta.optJSONArray("tool_calls")
@@ -505,13 +638,13 @@ class RemoteLlmClient(
                                         val entry = callBuilders.getOrPut(idx) {
                                             Triple(StringBuilder(), StringBuilder(), StringBuilder())
                                         }
-                                        val id = tc.optString("id", "")
-                                        if (id.isNotEmpty()) entry.first.append(id)
+                                        val id = tc.optNonNullString("id", "")
+                                        if (id.isNotEmpty() && entry.first.toString() != id) entry.first.append(id)
                                         val fn = tc.optJSONObject("function")
                                         if (fn != null) {
-                                            val name = fn.optString("name", "")
-                                            if (name.isNotEmpty()) entry.second.append(name)
-                                            val args = fn.optString("arguments", "")
+                                            val name = fn.optNonNullString("name", "")
+                                            if (name.isNotEmpty() && entry.second.toString() != name) entry.second.append(name)
+                                            val args = fn.optNonNullString("arguments", "")
                                             if (args.isNotEmpty()) entry.third.append(args)
                                         }
                                     }
@@ -520,6 +653,7 @@ class RemoteLlmClient(
                         }
                         line = reader.readLine()
                     }
+                    thinkSplitter.flush()
                 }
             } finally {
                 activeConn.compareAndSet(conn, null)
@@ -596,11 +730,11 @@ class RemoteLlmClient(
                 is JSONArray -> {
                     for (j in 0 until contentObj.length()) {
                         val part = contentObj.optJSONObject(j) ?: continue
-                        val type = part.optString("type", "")
+                        val type = part.optNonNullString("type", "")
                         if (type == "image_url") {
                             total += 256
                         } else {
-                            total += ToolCatalog.estimateTextTokens(part.optString("text", ""))
+                            total += ToolCatalog.estimateTextTokens(part.optNonNullString("text", ""))
                         }
                     }
                 }
@@ -651,10 +785,10 @@ class RemoteLlmClient(
         var prunedCount = 0
         for (i in 1 until protectFrom) {
             val m = messages.optJSONObject(i) ?: continue
-            if (m.optString("role") == "tool") {
-                val content = m.optString("content", "")
+            if (m.optNonNullString("role") == "tool") {
+                val content = m.optNonNullString("content", "")
                 if (content.length > 240) {
-                    val tName = m.optString("name", "tool").ifBlank { "tool" }
+                    val tName = m.optNonNullString("name", "tool").ifBlank { "tool" }
                     m.put("content", "[省略済: ${tName}の結果（元${content.length}文字）]")
                     prunedCount++
                 }
@@ -678,11 +812,11 @@ class RemoteLlmClient(
             val transcript = buildString {
                 for (i in 1 until tailStart) {
                     val m = messages.optJSONObject(i) ?: continue
-                    val role = m.optString("role", "")
+                    val role = m.optNonNullString("role", "")
                     val content = when (val c = m.opt("content")) {
                         is String -> c
                         is JSONArray -> (0 until c.length()).mapNotNull { idx ->
-                            c.optJSONObject(idx)?.optString("text", "")?.takeIf { it.isNotBlank() }
+                            c.optJSONObject(idx)?.optNonNullString("text", "")?.takeIf { it.isNotBlank() }
                         }.joinToString(" ")
                         else -> ""
                     }.replace("\n", " ").take(700)
@@ -690,7 +824,7 @@ class RemoteLlmClient(
                         val label = when (role) {
                             "user" -> "User"
                             "assistant" -> "Assistant"
-                            "tool" -> "Tool(${m.optString("name", "tool")})"
+                            "tool" -> "Tool(${m.optNonNullString("name", "tool")})"
                             else -> role
                         }
                         appendLine("$label: $content")
@@ -724,7 +858,7 @@ class RemoteLlmClient(
                 var lastUserMsg: JSONObject? = null
                 for (i in (tailStart - 1) downTo 1) {
                     val m = messages.optJSONObject(i) ?: continue
-                    if (m.optString("role") == "user") {
+                    if (m.optNonNullString("role") == "user") {
                         lastUserMsg = JSONObject(m.toString())
                         break
                     }
@@ -754,8 +888,8 @@ class RemoteLlmClient(
                 .coerceIn(1200, 12000)
             for (i in latestStart until working.length()) {
                 val m = working.optJSONObject(i) ?: continue
-                if (m.optString("role") == "tool") {
-                    val content = m.optString("content", "")
+                if (m.optNonNullString("role") == "tool") {
+                    val content = m.optNonNullString("content", "")
                     if (content.length > perToolCharCap) {
                         val headLen = (perToolCharCap * 0.70f).toInt()
                         val tailLen = (perToolCharCap * 0.25f).toInt()
@@ -810,9 +944,9 @@ class RemoteLlmClient(
                 val body = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
                 val root = JSONObject(body)
                 val text = if (isOpenAi) {
-                    root.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")?.optString("content", "")
+                    root.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")?.optNonNullString("content", "")
                 } else {
-                    root.optJSONObject("message")?.optString("content", "")
+                    root.optJSONObject("message")?.optNonNullString("content", "")
                 }
                 text?.trim()?.take(1200)?.ifBlank { null }
             } finally {
@@ -888,23 +1022,23 @@ class RemoteLlmClient(
 
     private fun executeLocalTool(core: MonolithToolCore, name: String, args: JSONObject): Map<String, Any> {
         return when (name) {
-            "webSearch" -> core.webSearch(args.optString("query"), args.optInt("maxResults", 5))
-            "fetchWebPage" -> core.fetchWebPage(args.optString("url"), args.optInt("maxChars", 4000))
-            "listFiles" -> core.listFiles(args.optString("path"))
-            "createDirectory" -> core.createDirectory(args.optString("path"))
-            "moveFileOrFolder" -> core.moveFileOrFolder(args.optString("sourcePath"), args.optString("destinationPath"))
-            "moveMultiple" -> core.moveMultiple(args.optString("sourcePathsCsv"), args.optString("destinationDir"))
-            "copyFileOrFolder" -> core.copyFileOrFolder(args.optString("sourcePath"), args.optString("destinationPath"))
-            "readTextFile" -> core.readTextFile(args.optString("path"), args.optInt("maxChars", 8000))
-            "writeTextFile" -> core.writeTextFile(args.optString("path"), args.optString("content"), args.optBoolean("append", false))
-            "searchFiles" -> core.searchFiles(args.optString("rootPath").ifBlank { args.optString("directory") }, args.optString("query"))
-            "deleteFile" -> core.deleteFile(args.optString("path"))
-            "copyToClipboard" -> core.copyToClipboard(args.optString("text"))
+            "webSearch" -> core.webSearch(args.optNonNullString("query"), args.optInt("maxResults", 5))
+            "fetchWebPage" -> core.fetchWebPage(args.optNonNullString("url"), args.optInt("maxChars", 4000))
+            "listFiles" -> core.listFiles(args.optNonNullString("path"))
+            "createDirectory" -> core.createDirectory(args.optNonNullString("path"))
+            "moveFileOrFolder" -> core.moveFileOrFolder(args.optNonNullString("sourcePath"), args.optNonNullString("destinationPath"))
+            "moveMultiple" -> core.moveMultiple(args.optNonNullString("sourcePathsCsv"), args.optNonNullString("destinationDir"))
+            "copyFileOrFolder" -> core.copyFileOrFolder(args.optNonNullString("sourcePath"), args.optNonNullString("destinationPath"))
+            "readTextFile" -> core.readTextFile(args.optNonNullString("path"), args.optInt("maxChars", 8000))
+            "writeTextFile" -> core.writeTextFile(args.optNonNullString("path"), args.optNonNullString("content"), args.optBoolean("append", false))
+            "searchFiles" -> core.searchFiles(args.optNonNullString("rootPath").ifBlank { args.optNonNullString("directory") }, args.optNonNullString("query"))
+            "deleteFile" -> core.deleteFile(args.optNonNullString("path"))
+            "copyToClipboard" -> core.copyToClipboard(args.optNonNullString("text"))
             "readClipboard" -> core.readClipboard()
-            "openUrl" -> core.openUrl(args.optString("url"))
-            "runShell" -> core.runShell(args.optString("command"))
-            "runTermuxCommand" -> core.runTermuxCommand(args.optString("commandPath"), args.optString("argumentsCsv"))
-            "searchMemory" -> core.searchMemory(args.optString("query"), args.optInt("topK", args.optInt("top_k", 4)))
+            "openUrl" -> core.openUrl(args.optNonNullString("url"))
+            "runShell" -> core.runShell(args.optNonNullString("command"))
+            "runTermuxCommand" -> core.runTermuxCommand(args.optNonNullString("commandPath"), args.optNonNullString("argumentsCsv"))
+            "searchMemory" -> core.searchMemory(args.optNonNullString("query"), args.optInt("topK", args.optInt("top_k", 4)))
             else -> mapOf("status" to "error", "message" to "Unknown tool: $name")
         }
     }
