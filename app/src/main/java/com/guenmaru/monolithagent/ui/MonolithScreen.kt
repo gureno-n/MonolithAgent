@@ -296,6 +296,9 @@ private fun MonolithScreenContent(
             onDeleteScheduledTask = { viewModel.deleteScheduledTask(it) },
             onRunScheduledTaskNow = { viewModel.runScheduledTaskNow(it) },
             onSaveRemoteConfig = { url, key -> viewModel.saveRemoteConfig(url, key) },
+            onSelectRemotePreset = { viewModel.selectRemotePreset(it) },
+            onAddRemotePreset = { n, u, k -> viewModel.addRemotePreset(n, u, k) },
+            onDeleteRemotePreset = { viewModel.deleteRemotePreset(it) },
             onFetchRemoteModels = { viewModel.fetchRemoteModels() },
             onRequestAllFilesAccess = onRequestAllFilesAccess,
             onRescanModels = { viewModel.refreshAndInitializeModels() }

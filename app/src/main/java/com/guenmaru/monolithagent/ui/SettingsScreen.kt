@@ -82,6 +82,7 @@ import androidx.compose.ui.unit.sp
 import com.guenmaru.monolithagent.data.AppThemeMode
 import com.guenmaru.monolithagent.data.LlmProvider
 import com.guenmaru.monolithagent.data.LocalRagMode
+import com.guenmaru.monolithagent.data.RemoteEndpointPreset
 import com.guenmaru.monolithagent.data.ToolCatalog
 import com.guenmaru.monolithagent.audio.IrodoriTtsEngine
 import com.guenmaru.monolithagent.data.TtsEngineMode
@@ -122,6 +123,9 @@ fun SettingsScreen(
     onDeleteScheduledTask: (String) -> Unit,
     onRunScheduledTaskNow: (String) -> Unit,
     onSaveRemoteConfig: (String, String) -> Unit,
+    onSelectRemotePreset: (String) -> Unit,
+    onAddRemotePreset: (String, String, String) -> Unit,
+    onDeleteRemotePreset: (String) -> Unit,
     onFetchRemoteModels: () -> Unit,
     onRequestAllFilesAccess: () -> Unit,
     onRescanModels: () -> Unit
@@ -133,9 +137,10 @@ fun SettingsScreen(
     var modelsPathDraft by remember(state.modelsFolderPath) { mutableStateOf(state.modelsFolderPath) }
     var exportPathDraft by remember(state.exportFolderPath) { mutableStateOf(state.exportFolderPath) }
     var archivePathDraft by remember(state.archiveFolderPath) { mutableStateOf(state.archiveFolderPath) }
-    var remoteUrlDraft by remember(state.remoteBaseUrl) { mutableStateOf(state.remoteBaseUrl) }
-    var remoteApiKeyDraft by remember(state.remoteApiKey) { mutableStateOf(state.remoteApiKey) }
+    var remoteUrlDraft by remember(state.remoteBaseUrl, state.activeRemotePresetId) { mutableStateOf(state.remoteBaseUrl) }
+    var remoteApiKeyDraft by remember(state.remoteApiKey, state.activeRemotePresetId) { mutableStateOf(state.remoteApiKey) }
     val isRemoteModel = state.availableModels.firstOrNull { it.id == state.selectedModelId }?.provider == LlmProvider.REMOTE
+    var showAddPresetDialog by remember { mutableStateOf(false) }
     var showAddScheduleDialog by remember { mutableStateOf(false) }
     var editingScheduleTask by remember { mutableStateOf<ScheduledTask?>(null) }
 
@@ -321,6 +326,66 @@ fun SettingsScreen(
 
                 // Remote LLM (Ollama / OpenAI-compatible)
                 SettingsSectionCard(title = "Remote") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        state.remotePresets.forEach { preset ->
+                            val selected = preset.id == state.activeRemotePresetId
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (selected) colors.accentPrimary.copy(alpha = 0.22f) else colors.bg)
+                                    .border(
+                                        1.dp,
+                                        if (selected) colors.accentPrimary else colors.border,
+                                        RoundedCornerShape(8.dp)
+                                    )
+                                    .clickable { onSelectRemotePreset(preset.id) }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = preset.name,
+                                    color = if (selected) colors.accentPrimary else colors.textSecondary,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                                )
+                                if (selected && state.remotePresets.size > 1) {
+                                    Icon(
+                                        Icons.Default.DeleteOutline,
+                                        contentDescription = "削除",
+                                        tint = colors.textSecondary,
+                                        modifier = Modifier
+                                            .size(13.dp)
+                                            .clickable { onDeleteRemotePreset(preset.id) }
+                                    )
+                                }
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(colors.bg)
+                                .border(1.dp, colors.border, RoundedCornerShape(8.dp))
+                                .clickable { showAddPresetDialog = true }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "+",
+                                color = colors.accentSecondary,
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
                     val connColor = when (state.remoteConnected) {
                         true -> colors.accentSecondary
                         false -> colors.accentDanger
@@ -872,6 +937,60 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+
+    if (showAddPresetDialog) {
+        var newName by remember { mutableStateOf("") }
+        var newUrl by remember { mutableStateOf("http://127.0.0.1:8080/v1") }
+        var newKey by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showAddPresetDialog = false },
+            containerColor = colors.surface,
+            titleContentColor = colors.textPrimary,
+            title = { Text("Remoteプリセット", fontWeight = FontWeight.Bold, fontSize = 15.sp) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = newName,
+                        onValueChange = { newName = it },
+                        singleLine = true,
+                        placeholder = { Text("名前 (例: MobiInfer / Colab)", fontSize = 12.sp) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = newUrl,
+                        onValueChange = { newUrl = it },
+                        singleLine = true,
+                        placeholder = { Text("http://127.0.0.1:8080/v1", fontSize = 12.sp) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = newKey,
+                        onValueChange = { newKey = it },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        placeholder = { Text("API Key", fontSize = 12.sp) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onAddRemotePreset(newName, newUrl, newKey)
+                        showAddPresetDialog = false
+                    },
+                    enabled = newUrl.isNotBlank()
+                ) {
+                    Text("追加", color = colors.accentPrimary, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAddPresetDialog = false }) {
+                    Text("キャンセル", color = colors.textSecondary)
+                }
+            }
+        )
     }
 
     if (showAddScheduleDialog) {

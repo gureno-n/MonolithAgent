@@ -25,6 +25,7 @@ import com.guenmaru.monolithagent.data.AppThemeMode
 import com.guenmaru.monolithagent.data.LlmModelOption
 import com.guenmaru.monolithagent.data.LlmProvider
 import com.guenmaru.monolithagent.data.LocalRagMode
+import com.guenmaru.monolithagent.data.RemoteEndpointPreset
 import com.guenmaru.monolithagent.data.ResourceLimitMode
 import com.guenmaru.monolithagent.data.SessionRepository
 import com.guenmaru.monolithagent.data.ToolCatalog
@@ -90,6 +91,8 @@ data class MonolithUiState(
     val availableModels: List<LlmModelOption> = emptyList(),
     val remoteBaseUrl: String = AppSettingsRepository.DEFAULT_REMOTE_URL,
     val remoteApiKey: String = "",
+    val remotePresets: List<RemoteEndpointPreset> = emptyList(),
+    val activeRemotePresetId: String = "",
     val discoveredRemoteModels: List<String> = emptyList(),
     val remoteConnected: Boolean? = null,
     val isFetchingRemoteModels: Boolean = false,
@@ -156,6 +159,8 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             selectedModelId = initialSettings.selectedModelId,
             remoteBaseUrl = initialSettings.remoteBaseUrl,
             remoteApiKey = initialSettings.remoteApiKey,
+            remotePresets = initialSettings.remotePresets,
+            activeRemotePresetId = initialSettings.activeRemotePresetId,
             discoveredRemoteModels = initialSettings.discoveredRemoteModels,
             maxContextTokens = initialSettings.maxContextTokens,
             ttsEngineMode = initialSettings.ttsEngineMode,
@@ -617,12 +622,85 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         val cleanUrl = baseUrl.trim().trimEnd('/')
         val cleanKey = apiKey.trim()
         settingsRepo.saveRemoteConfig(cleanUrl, cleanKey)
+        val curState = _uiState.value
+        val activeId = curState.activeRemotePresetId
+        val updatedPresets = curState.remotePresets.map { p ->
+            if (p.id == activeId) p.copy(baseUrl = cleanUrl, apiKey = cleanKey) else p
+        }
+        if (updatedPresets.isNotEmpty()) {
+            settingsRepo.saveRemotePresets(updatedPresets, activeId)
+        }
         _uiState.update { state ->
             val isRemote = activeModelOption(state).provider == LlmProvider.REMOTE
             state.copy(
                 remoteBaseUrl = cleanUrl,
                 remoteApiKey = cleanKey,
+                remotePresets = updatedPresets,
                 llmReady = if (isRemote) cleanUrl.isNotBlank() else state.llmReady
+            )
+        }
+        fetchRemoteModels()
+    }
+
+    fun selectRemotePreset(presetId: String) {
+        val cur = _uiState.value
+        val target = cur.remotePresets.firstOrNull { it.id == presetId } ?: return
+        val cleanUrl = target.baseUrl.trim().trimEnd('/')
+        val cleanKey = target.apiKey.trim()
+        settingsRepo.saveRemoteConfig(cleanUrl, cleanKey)
+        settingsRepo.saveRemotePresets(cur.remotePresets, target.id)
+        _uiState.update { state ->
+            val isRemote = activeModelOption(state).provider == LlmProvider.REMOTE
+            state.copy(
+                activeRemotePresetId = target.id,
+                remoteBaseUrl = cleanUrl,
+                remoteApiKey = cleanKey,
+                remoteConnected = null,
+                llmReady = if (isRemote) cleanUrl.isNotBlank() else state.llmReady,
+                statusBanner = "Remote: ${target.name}"
+            )
+        }
+        fetchRemoteModels()
+    }
+
+    fun addRemotePreset(name: String, baseUrl: String, apiKey: String) {
+        val cleanUrl = baseUrl.trim().trimEnd('/')
+        if (cleanUrl.isBlank()) return
+        val cleanName = name.trim().ifBlank { cleanUrl.removePrefix("http://").removePrefix("https://").take(14) }
+        val cleanKey = apiKey.trim()
+        val preset = RemoteEndpointPreset(name = cleanName, baseUrl = cleanUrl, apiKey = cleanKey)
+        val updated = _uiState.value.remotePresets + preset
+        settingsRepo.saveRemoteConfig(cleanUrl, cleanKey)
+        settingsRepo.saveRemotePresets(updated, preset.id)
+        _uiState.update { state ->
+            val isRemote = activeModelOption(state).provider == LlmProvider.REMOTE
+            state.copy(
+                remotePresets = updated,
+                activeRemotePresetId = preset.id,
+                remoteBaseUrl = cleanUrl,
+                remoteApiKey = cleanKey,
+                remoteConnected = null,
+                llmReady = if (isRemote) true else state.llmReady,
+                statusBanner = "プリセット追加: $cleanName"
+            )
+        }
+        fetchRemoteModels()
+    }
+
+    fun deleteRemotePreset(presetId: String) {
+        val cur = _uiState.value
+        if (cur.remotePresets.size <= 1) return
+        val updated = cur.remotePresets.filterNot { it.id == presetId }
+        val nextActive = if (cur.activeRemotePresetId == presetId) updated.first() else (updated.firstOrNull { it.id == cur.activeRemotePresetId } ?: updated.first())
+        settingsRepo.saveRemotePresets(updated, nextActive.id)
+        settingsRepo.saveRemoteConfig(nextActive.baseUrl, nextActive.apiKey)
+        _uiState.update { state ->
+            state.copy(
+                remotePresets = updated,
+                activeRemotePresetId = nextActive.id,
+                remoteBaseUrl = nextActive.baseUrl,
+                remoteApiKey = nextActive.apiKey,
+                remoteConnected = null
             )
         }
         fetchRemoteModels()
@@ -651,8 +729,9 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                                     it.modelName.lowercase(Locale.US).substringBefore(":") == rawName ||
                                     it.modelName.lowercase(Locale.US).contains(rawName))
                         }
-                        if (matched != null) {
-                            nextSelected = matched.id
+                        val fallbackFirst = matched ?: opts.firstOrNull { it.provider == LlmProvider.REMOTE }
+                        if (fallbackFirst != null) {
+                            nextSelected = fallbackFirst.id
                             settingsRepo.saveSelectedModelId(nextSelected)
                         }
                     }

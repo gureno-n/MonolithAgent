@@ -1,7 +1,10 @@
 package com.guenmaru.monolithagent.data
 
 import android.content.Context
+import com.google.gson.Gson
+import com.google.gson.reflect.TypeToken
 import com.guenmaru.monolithagent.audio.SherpaVoiceEngine
+import java.util.UUID
 
 enum class TtsEngineMode(val label: String) {
     ANDROID("Android"),
@@ -36,6 +39,13 @@ data class LlmModelOption(
     val label: String,
     val provider: LlmProvider,
     val modelName: String
+)
+
+data class RemoteEndpointPreset(
+    val id: String = UUID.randomUUID().toString(),
+    val name: String = "",
+    val baseUrl: String = "",
+    val apiKey: String = ""
 )
 
 data class ToolDescriptor(
@@ -94,6 +104,8 @@ data class AppSettingsData(
     val selectedModelId: String = AppSettingsRepository.LOCAL_DEFAULT_MODEL_ID,
     val remoteBaseUrl: String = AppSettingsRepository.DEFAULT_REMOTE_URL,
     val remoteApiKey: String = "",
+    val remotePresets: List<RemoteEndpointPreset> = emptyList(),
+    val activeRemotePresetId: String = "",
     val discoveredRemoteModels: List<String> = emptyList(),
     val maxContextTokens: Int = 8192,
     val ttsEngineMode: TtsEngineMode = TtsEngineMode.ANDROID,
@@ -164,6 +176,12 @@ class AppSettingsRepository(context: Context) {
 
         val remoteApiKey = prefs.getString(KEY_REMOTE_API_KEY, "")?.trim().orEmpty()
 
+        val presets = loadRemotePresetsInternal(remoteUrl, remoteApiKey)
+        val savedActiveId = prefs.getString(KEY_ACTIVE_REMOTE_PRESET_ID, "")?.trim().orEmpty()
+        val activePreset = presets.firstOrNull { it.id == savedActiveId }
+            ?: presets.firstOrNull { it.baseUrl.equals(remoteUrl, ignoreCase = true) }
+            ?: presets.first()
+
         val discovered = prefs.getString(KEY_DISCOVERED_REMOTE_MODELS, "")
             .orEmpty()
             .split("\n")
@@ -186,6 +204,8 @@ class AppSettingsRepository(context: Context) {
             selectedModelId = selectedModelId,
             remoteBaseUrl = remoteUrl,
             remoteApiKey = remoteApiKey,
+            remotePresets = presets,
+            activeRemotePresetId = activePreset.id,
             discoveredRemoteModels = discovered,
             maxContextTokens = prefs.getInt(KEY_MAX_TOKENS, 8192),
             ttsEngineMode = mode,
@@ -227,6 +247,40 @@ class AppSettingsRepository(context: Context) {
 
     fun saveSelectedModelId(modelId: String) {
         prefs.edit().putString(KEY_SELECTED_MODEL_ID, modelId).apply()
+    }
+
+    private fun loadRemotePresetsInternal(fallbackUrl: String, fallbackKey: String): List<RemoteEndpointPreset> {
+        val raw = prefs.getString(KEY_REMOTE_PRESETS, null)
+        if (!raw.isNullOrBlank()) {
+            val parsed = runCatching {
+                val type = object : TypeToken<List<RemoteEndpointPreset>>() {}.type
+                Gson().fromJson<List<RemoteEndpointPreset>>(raw, type)
+            }.getOrNull().orEmpty().filter { it.name.isNotBlank() && it.baseUrl.isNotBlank() }
+            if (parsed.isNotEmpty()) return parsed
+        }
+        val defaults = listOf(
+            RemoteEndpointPreset(
+                id = "preset_home_pc",
+                name = "自宅PC",
+                baseUrl = fallbackUrl.ifBlank { DEFAULT_REMOTE_URL },
+                apiKey = fallbackKey
+            ),
+            RemoteEndpointPreset(
+                id = "preset_mobiinfer",
+                name = "MobiInfer",
+                baseUrl = DEFAULT_MOBIINFER_URL,
+                apiKey = ""
+            )
+        )
+        saveRemotePresets(defaults, defaults.first().id)
+        return defaults
+    }
+
+    fun saveRemotePresets(presets: List<RemoteEndpointPreset>, activePresetId: String) {
+        prefs.edit()
+            .putString(KEY_REMOTE_PRESETS, Gson().toJson(presets))
+            .putString(KEY_ACTIVE_REMOTE_PRESET_ID, activePresetId)
+            .apply()
     }
 
     fun saveRemoteConfig(baseUrl: String, apiKey: String) {
@@ -314,6 +368,8 @@ class AppSettingsRepository(context: Context) {
         private const val KEY_SELECTED_MODEL_ID = "selected_model_id"
         private const val KEY_REMOTE_BASE_URL = "remote_base_url"
         private const val KEY_REMOTE_API_KEY = "remote_api_key"
+        private const val KEY_REMOTE_PRESETS = "remote_presets_json"
+        private const val KEY_ACTIVE_REMOTE_PRESET_ID = "active_remote_preset_id"
         private const val KEY_DISCOVERED_REMOTE_MODELS = "discovered_remote_models"
         private const val KEY_MAX_TOKENS = "max_context_tokens"
         private const val KEY_TTS_ENGINE_MODE = "tts_engine_mode"
@@ -337,6 +393,7 @@ class AppSettingsRepository(context: Context) {
 
         const val LOCAL_DEFAULT_MODEL_ID = "local:default"
         const val DEFAULT_REMOTE_URL = "http://192.168.1.10:11434"
+        const val DEFAULT_MOBIINFER_URL = "http://127.0.0.1:8080/v1"
         const val DEFAULT_MEMORY_FOLDER_PATH = "Documents/MonolithMemory"
         const val DEFAULT_SKILLS_FOLDER_PATH = "Documents/Context/assets/skills"
         const val DEFAULT_MODELS_FOLDER_PATH = "Documents/MonolithModels"
