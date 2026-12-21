@@ -1990,7 +1990,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 updateAssistantMessage(targetSessionId, assistantMsg.id) { msg ->
                     val nextThought = if (thoughtChunk.isNotEmpty()) msg.thought + thoughtChunk else msg.thought
                     val nextText = if (textChunk.isNotEmpty()) {
-                        (msg.text + textChunk).replace(Regex("^\\[VOICE_MODE\\]\\s*"), "")
+                        sanitizeAssistantDisplayText(msg.text + textChunk)
                     } else msg.text
                     val nextStatus = when {
                         nextText.isNotBlank() -> ""
@@ -2132,7 +2132,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             }.onSuccess {
                 updateAssistantMessage(targetSessionId, assistantMsg.id) { msg ->
                     msg.copy(
-                        text = msg.text.replace(Regex("^\\[VOICE_MODE\\]\\s*"), "").trim(),
+                        text = sanitizeAssistantDisplayText(msg.text).trim(),
                         isStreaming = false,
                         statusText = ""
                     )
@@ -2601,6 +2601,26 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             _uiState.update { it.copy(irodoriVoiceOptions = irodoriTts.listVoiceOptions()) }
         }
         _uiState.update { it.copy(showSettingsScreen = show, showSetupDialog = false) }
+    }
+
+    private fun sanitizeAssistantDisplayText(raw: String): String {
+        var s = raw
+        // Strip leaked [VOICE_MODE] tags anywhere in text
+        s = s.replace(Regex("\\[VOICE_MODE\\]\\s*"), "")
+        // Strip <tool_call>...</tool_call> and <function=...>...</function> blocks (complete or in-progress)
+        s = s.replace(Regex("<tool_call>[\\s\\S]*?(?:</tool_call>|$)"), "")
+        s = s.replace(Regex("<function=[A-Za-z0-9_]+>[\\s\\S]*?(?:</function>|$)"), "")
+        s = s.replace(Regex("<invoke\\s+name=\"[A-Za-z0-9_]+\"[\\s\\S]*?(?:</invoke>|$)"), "")
+        // Strip MiniCPM5 / MobiInfer stripped-token inline tool markup:
+        // e.g. ` name="webSearch"> name="maxResults">8 name="query">...` up to blank line or end
+        val toolAlt = ToolCatalog.all.joinToString("|") { Regex.escape(it.id) }
+        s = s.replace(
+            Regex("(?:^|\\n)[ \\t]*name=\"(?:$toolAlt)\"\\s*>[\\s\\S]*?(?=\\n\\s*\\n|$)"),
+            ""
+        )
+        // Collapse excessive blank lines left after stripping
+        s = s.replace(Regex("\\n{3,}"), "\n\n")
+        return s
     }
 
     private fun updateAssistantMessage(sessionId: String, id: String, transform: (ChatMessage) -> ChatMessage) {

@@ -250,8 +250,14 @@ class RemoteLlmClient(
 
             val nowStr = SimpleDateFormat("yyyy-MM-dd (E) HH:mm", Locale.JAPAN).format(Date())
             val memFull = if (memoryFolderPath.startsWith("/")) memoryFolderPath else "/storage/emulated/0/$memoryFolderPath"
+            val rawSystem = systemPrompt.ifBlank { AppSettingsRepository.DEFAULT_SYSTEM_PROMPT }
+            val cleanedSystem = if (mode != InteractionMode.VOICE) {
+                rawSystem.lines().filterNot { it.contains("[VOICE_MODE]") }.joinToString("\n")
+            } else {
+                rawSystem
+            }
             val fullSystem = buildString {
-                append(systemPrompt.ifBlank { AppSettingsRepository.DEFAULT_SYSTEM_PROMPT })
+                append(cleanedSystem)
                 append("\n\n現在日時: $nowStr JST（最新情報の検索時はこの年・日付を基準にすること）")
                 append("\n共有メモリフォルダ: $memFull（記憶・STATUS.md・進捗の参照や編集はこのフォルダを基準に行うこと）")
                 if (mode != InteractionMode.VOICE) {
