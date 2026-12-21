@@ -316,17 +316,13 @@ class MonolithScheduleWorker(
             }
         }
 
-        val isRemote = settings.selectedModelId.startsWith("remote:") && settings.remoteBaseUrl.isNotBlank()
-        val runRes: kotlin.Result<Unit> = if (isRemote) {
-            val remoteModel = settings.selectedModelId.removePrefix("remote:").trim()
-                .ifBlank {
-                    settings.discoveredRemoteModels.firstOrNull()
-                        ?: AppSettingsRepository.PRESET_REMOTE_MODELS.first()
-                }
+        val resolvedRemote = settings.resolveRemoteEndpoint(settings.selectedModelId)
+        val runRes: kotlin.Result<Unit> = if (resolvedRemote != null) {
+            val (remoteUrl, remoteKey, remoteModel) = resolvedRemote
             val remoteClient = RemoteLlmClient(applicationContext) { log -> toolLogs += log }
             remoteClient.streamReply(
-                baseUrl = settings.remoteBaseUrl,
-                apiKey = settings.remoteApiKey,
+                baseUrl = remoteUrl,
+                apiKey = remoteKey,
                 modelName = remoteModel,
                 systemPrompt = settings.systemPrompt,
                 memoryFolderPath = settings.memoryFolderPath,

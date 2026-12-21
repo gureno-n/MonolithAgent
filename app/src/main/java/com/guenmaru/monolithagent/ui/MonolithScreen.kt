@@ -130,6 +130,7 @@ import com.guenmaru.monolithagent.R
 import com.guenmaru.monolithagent.audio.VoiceState
 import com.guenmaru.monolithagent.data.LlmModelOption
 import com.guenmaru.monolithagent.data.LlmProvider
+import com.guenmaru.monolithagent.data.RemoteEndpointPreset
 import com.guenmaru.monolithagent.data.LocalRagMode
 import com.guenmaru.monolithagent.data.ResourceLimitMode
 import com.guenmaru.monolithagent.data.ToolCatalog
@@ -384,10 +385,10 @@ private fun MonolithScreenContent(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    val activeModel = state.availableModels.firstOrNull { it.id == state.selectedModelId }
-                    val llmChipLabel = if (activeModel?.provider == LlmProvider.REMOTE) {
-                        val shortName = activeModel.modelName.substringAfterLast("/").take(16)
-                        "REMOTE:$shortName(${state.maxContextTokens / 1024}K)"
+                    val activeModel = viewModel.activeModelOption(state)
+                    val llmChipLabel = if (activeModel.provider == LlmProvider.REMOTE) {
+                        val shortName = activeModel.modelName.substringAfterLast("/").take(14)
+                        "${activeModel.providerLabel}:$shortName(${state.maxContextTokens / 1024}K)"
                     } else {
                         "LLM:${state.llmBackend}(${state.maxContextTokens / 1024}K)"
                     }
@@ -631,6 +632,9 @@ private fun MonolithScreenContent(
         QuickSetupDialog(
             availableModels = state.availableModels,
             selectedModelId = state.selectedModelId,
+            remotePresets = state.remotePresets,
+            presetConnected = state.presetConnected,
+            isFetchingRemoteModels = state.isFetchingRemoteModels,
             maxContextTokens = state.maxContextTokens,
             hasAllFilesAccess = hasAllFilesAccess,
             canShare = state.messages.isNotEmpty(),
@@ -645,6 +649,7 @@ private fun MonolithScreenContent(
                 viewModel.setShowSetupDialog(false)
             },
             onSelectModel = { viewModel.selectModel(it) },
+            onRefreshRemoteModels = { presetId -> viewModel.fetchRemoteModels(autoSelectPresetId = presetId) },
             onSelectContextTokens = { viewModel.setMaxContextTokens(it) },
             onRequestAllFilesAccess = onRequestAllFilesAccess,
             onRescan = { viewModel.refreshAndInitializeModels() },
@@ -1351,12 +1356,16 @@ private fun EditUserMessageDialog(
 private fun QuickSetupDialog(
     availableModels: List<LlmModelOption>,
     selectedModelId: String,
+    remotePresets: List<RemoteEndpointPreset>,
+    presetConnected: Map<String, Boolean>,
+    isFetchingRemoteModels: Boolean,
     maxContextTokens: Int,
     hasAllFilesAccess: Boolean,
     canShare: Boolean,
     onNewSession: () -> Unit,
     onShareSession: () -> Unit,
     onSelectModel: (LlmModelOption) -> Unit,
+    onRefreshRemoteModels: (String?) -> Unit,
     onSelectContextTokens: (Int) -> Unit,
     onRequestAllFilesAccess: () -> Unit,
     onRescan: () -> Unit,
@@ -1365,7 +1374,22 @@ private fun QuickSetupDialog(
 ) {
     val colors = LocalMonolithColors.current
     val selectedModel = availableModels.firstOrNull { it.id == selectedModelId } ?: availableModels.firstOrNull()
-    val isRemote = selectedModel?.provider == LlmProvider.REMOTE
+    val initialProviderKey = if (selectedModel?.provider == LlmProvider.REMOTE && !selectedModel.presetId.isNullOrBlank()) {
+        selectedModel.presetId
+    } else {
+        "LOCAL"
+    }
+    var selectedProviderKey by remember(selectedModelId) { mutableStateOf(initialProviderKey) }
+    val providerModels = remember(availableModels, selectedProviderKey) {
+        if (selectedProviderKey == "LOCAL") {
+            availableModels.filter { it.provider == LlmProvider.LOCAL }
+        } else {
+            availableModels.filter { it.provider == LlmProvider.REMOTE && it.presetId == selectedProviderKey }
+        }
+    }
+    val displayedModel = providerModels.firstOrNull { it.id == selectedModelId } ?: providerModels.firstOrNull()
+    val isRemote = selectedProviderKey != "LOCAL"
+    val selectedPreset = remotePresets.firstOrNull { it.id == selectedProviderKey }
     val contextChoices = if (isRemote) {
         listOf(8192 to "8K", 16384 to "16K", 32768 to "32K", 65536 to "64K")
     } else {
@@ -1424,7 +1448,7 @@ private fun QuickSetupDialog(
                     }
                 }
 
-                // Model Selector Dropdown
+                // Provider & Model Selector
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1432,24 +1456,129 @@ private fun QuickSetupDialog(
                         .background(colors.card)
                         .border(1.dp, colors.border, RoundedCornerShape(8.dp))
                         .padding(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text("モデル", color = colors.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("モデル", color = colors.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Box(
+                            modifier = Modifier
+                                .size(26.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(colors.bg)
+                                .border(1.dp, colors.border, RoundedCornerShape(6.dp))
+                                .clickable(enabled = !isFetchingRemoteModels) {
+                                    onRefreshRemoteModels(if (isRemote) selectedProviderKey else null)
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = "再取得",
+                                tint = if (isFetchingRemoteModels) colors.accentPrimary else colors.textSecondary,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
+                    }
+
+                    // Step 1: Provider chips (LOCAL / MobiInfer / 自宅PC / custom)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val localSelected = selectedProviderKey == "LOCAL"
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (localSelected) colors.chipSelectedBg else colors.bg)
+                                .border(1.dp, if (localSelected) colors.accentPrimary else colors.border, RoundedCornerShape(6.dp))
+                                .clickable {
+                                    selectedProviderKey = "LOCAL"
+                                    val firstLocal = availableModels.firstOrNull { it.provider == LlmProvider.LOCAL }
+                                    if (firstLocal != null) onSelectModel(firstLocal)
+                                }
+                                .padding(horizontal = 9.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Text(
+                                text = "LOCAL",
+                                color = if (localSelected) colors.accentPrimary else colors.textSecondary,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = if (localSelected) FontWeight.Bold else FontWeight.Medium
+                            )
+                        }
+
+                        for (preset in remotePresets) {
+                            val active = selectedProviderKey == preset.id
+                            val online = presetConnected[preset.id] == true
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (active) colors.chipSelectedBg else colors.bg)
+                                    .border(1.dp, if (active) colors.accentSecondary else colors.border, RoundedCornerShape(6.dp))
+                                    .clickable {
+                                        selectedProviderKey = preset.id
+                                        val firstForPreset = availableModels.firstOrNull {
+                                            it.provider == LlmProvider.REMOTE && it.presetId == preset.id
+                                        }
+                                        if (firstForPreset != null) {
+                                            onSelectModel(firstForPreset)
+                                        } else {
+                                            onRefreshRemoteModels(preset.id)
+                                        }
+                                    }
+                                    .padding(horizontal = 9.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(if (online) colors.accentPrimary else colors.border)
+                                )
+                                Text(
+                                    text = preset.name,
+                                    color = if (active) colors.accentSecondary else colors.textSecondary,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+
+                    // Step 2: Model dropdown for selected provider
                     Box(modifier = Modifier.fillMaxWidth()) {
+                        val tagColor = if (isRemote) colors.accentSecondary else colors.accentPrimary
+                        val tagLabel = if (isRemote) (selectedPreset?.name ?: "REMOTE") else "LOCAL"
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(6.dp))
                                 .background(colors.bg)
-                                .border(1.dp, colors.accentPrimary.copy(alpha = 0.6f), RoundedCornerShape(6.dp))
-                                .clickable { modelMenuExpanded = true }
+                                .border(1.dp, tagColor.copy(alpha = 0.6f), RoundedCornerShape(6.dp))
+                                .clickable {
+                                    if (providerModels.isNotEmpty()) {
+                                        modelMenuExpanded = true
+                                    } else if (isRemote) {
+                                        onRefreshRemoteModels(selectedProviderKey)
+                                    }
+                                }
                                 .padding(horizontal = 10.dp, vertical = 9.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            val tagColor = if (isRemote) colors.accentSecondary else colors.accentPrimary
                             Text(
-                                text = if (isRemote) "REMOTE" else "LOCAL",
+                                text = tagLabel,
                                 color = tagColor,
                                 fontSize = 9.sp,
                                 fontFamily = FontFamily.Monospace,
@@ -1460,8 +1589,13 @@ private fun QuickSetupDialog(
                                     .padding(horizontal = 5.dp, vertical = 2.dp)
                             )
                             Text(
-                                text = selectedModel?.label ?: "Gemma 4",
-                                color = colors.textPrimary,
+                                text = when {
+                                    displayedModel != null -> displayedModel.label
+                                    isFetchingRemoteModels -> "取得中..."
+                                    isRemote -> "未接続（タップで再取得）"
+                                    else -> "Gemma 4"
+                                },
+                                color = if (displayedModel != null) colors.textPrimary else colors.textSecondary,
                                 fontSize = 12.sp,
                                 fontFamily = FontFamily.Monospace,
                                 maxLines = 1,
@@ -1481,7 +1615,7 @@ private fun QuickSetupDialog(
                             onDismissRequest = { modelMenuExpanded = false },
                             modifier = Modifier.background(colors.surface)
                         ) {
-                            for (option in availableModels) {
+                            for (option in providerModels) {
                                 val optionRemote = option.provider == LlmProvider.REMOTE
                                 val optionSelected = option.id == selectedModelId
                                 val optionTagColor = if (optionRemote) colors.accentSecondary else colors.accentPrimary
@@ -1492,7 +1626,7 @@ private fun QuickSetupDialog(
                                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
                                             Text(
-                                                text = if (optionRemote) "REMOTE" else "LOCAL",
+                                                text = option.providerLabel,
                                                 color = optionTagColor,
                                                 fontSize = 9.sp,
                                                 fontFamily = FontFamily.Monospace,

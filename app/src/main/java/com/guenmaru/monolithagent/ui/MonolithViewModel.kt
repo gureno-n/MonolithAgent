@@ -50,6 +50,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import java.io.File
 import java.io.FileOutputStream
@@ -94,6 +97,8 @@ data class MonolithUiState(
     val remotePresets: List<RemoteEndpointPreset> = emptyList(),
     val activeRemotePresetId: String = "",
     val discoveredRemoteModels: List<String> = emptyList(),
+    val discoveredModelsByPreset: Map<String, List<String>> = emptyMap(),
+    val presetConnected: Map<String, Boolean> = emptyMap(),
     val remoteConnected: Boolean? = null,
     val isFetchingRemoteModels: Boolean = false,
     val maxContextTokens: Int = 8192,
@@ -162,6 +167,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             remotePresets = initialSettings.remotePresets,
             activeRemotePresetId = initialSettings.activeRemotePresetId,
             discoveredRemoteModels = initialSettings.discoveredRemoteModels,
+            discoveredModelsByPreset = initialSettings.discoveredModelsByPreset,
             maxContextTokens = initialSettings.maxContextTokens,
             ttsEngineMode = initialSettings.ttsEngineMode,
             ttsSpeakerId = initialSettings.ttsSpeakerId,
@@ -234,7 +240,11 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         return if (ragToolActive) state.enabledToolIds + "searchMemory" else state.enabledToolIds - "searchMemory"
     }
 
-    private fun buildModelOptions(inv: ModelInventory?, discovered: List<String>): List<LlmModelOption> {
+    private fun buildModelOptions(
+        inv: ModelInventory?,
+        presets: List<RemoteEndpointPreset>,
+        discoveredByPreset: Map<String, List<String>>
+    ): List<LlmModelOption> {
         val list = mutableListOf<LlmModelOption>()
         val localFiles = inv?.llmModelFiles.orEmpty()
         if (localFiles.isNotEmpty()) {
@@ -244,7 +254,9 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     id = "local:${file.name}",
                     label = label,
                     provider = LlmProvider.LOCAL,
-                    modelName = file.absolutePath
+                    modelName = file.absolutePath,
+                    presetId = null,
+                    providerLabel = "LOCAL"
                 )
             }
         } else {
@@ -252,21 +264,38 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 id = AppSettingsRepository.LOCAL_DEFAULT_MODEL_ID,
                 label = "Gemma 4",
                 provider = LlmProvider.LOCAL,
-                modelName = "Gemma 4"
+                modelName = "Gemma 4",
+                presetId = null,
+                providerLabel = "LOCAL"
             )
         }
-        val remoteNames = linkedSetOf<String>()
-        remoteNames.addAll(discovered)
-        remoteNames.addAll(AppSettingsRepository.PRESET_REMOTE_MODELS)
-        for (name in remoteNames) {
-            list += LlmModelOption(
-                id = "remote:$name",
-                label = name,
-                provider = LlmProvider.REMOTE,
-                modelName = name
-            )
+        for (preset in presets) {
+            val names = linkedSetOf<String>()
+            names.addAll(discoveredByPreset[preset.id].orEmpty())
+            if (names.isEmpty() && preset.id == "preset_home_pc") {
+                names.addAll(AppSettingsRepository.PRESET_REMOTE_MODELS)
+            }
+            for (name in names) {
+                list += LlmModelOption(
+                    id = "remote:${preset.id}:$name",
+                    label = name,
+                    provider = LlmProvider.REMOTE,
+                    modelName = name,
+                    presetId = preset.id,
+                    providerLabel = preset.name.ifBlank { "REMOTE" },
+                    baseUrl = preset.baseUrl,
+                    apiKey = preset.apiKey
+                )
+            }
         }
         return list
+    }
+
+    private fun resolveRemoteEndpoint(state: MonolithUiState, opt: LlmModelOption): Pair<String, String> {
+        val preset = opt.presetId?.let { pid -> state.remotePresets.firstOrNull { it.id == pid } }
+        val url = opt.baseUrl.ifBlank { preset?.baseUrl ?: state.remoteBaseUrl }
+        val key = opt.apiKey.ifBlank { preset?.apiKey ?: state.remoteApiKey }
+        return url to key
     }
 
     private fun resolveLocalModelFile(inv: ModelInventory?, option: LlmModelOption): File? {
@@ -278,6 +307,14 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
 
     fun activeModelOption(state: MonolithUiState = _uiState.value): LlmModelOption {
         return state.availableModels.firstOrNull { it.id == state.selectedModelId }
+            ?: (if (state.selectedModelId.startsWith("remote:")) {
+                val legacyName = state.selectedModelId.removePrefix("remote:")
+                state.availableModels.firstOrNull {
+                    it.provider == LlmProvider.REMOTE && it.presetId == state.activeRemotePresetId && it.modelName == legacyName
+                } ?: state.availableModels.firstOrNull {
+                    it.provider == LlmProvider.REMOTE && it.modelName == legacyName
+                }
+            } else null)
             ?: (if (state.selectedModelId == AppSettingsRepository.LOCAL_DEFAULT_MODEL_ID) {
                 state.availableModels.firstOrNull { it.provider == LlmProvider.LOCAL }
             } else null)
@@ -587,14 +624,26 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         if (option.id == _uiState.value.selectedModelId) return
         settingsRepo.saveSelectedModelId(option.id)
         val isRemote = option.provider == LlmProvider.REMOTE
+        val matchedPreset = if (isRemote && option.presetId != null) {
+            _uiState.value.remotePresets.firstOrNull { it.id == option.presetId }
+        } else null
+        if (matchedPreset != null) {
+            settingsRepo.saveRemotePresets(_uiState.value.remotePresets, matchedPreset.id)
+            settingsRepo.saveRemoteConfig(matchedPreset.baseUrl, matchedPreset.apiKey)
+        }
         _uiState.update { state ->
-            val ready = if (isRemote) state.remoteBaseUrl.isNotBlank() else llmManager.isReady
-            val backend = if (isRemote) "REMOTE" else llmManager.backendLabel
+            val (effUrl, effKey) = if (isRemote) resolveRemoteEndpoint(state, option) else (state.remoteBaseUrl to state.remoteApiKey)
+            val ready = if (isRemote) effUrl.isNotBlank() else llmManager.isReady
+            val backend = if (isRemote) option.providerLabel else llmManager.backendLabel
             val vision = if (isRemote) true else llmManager.supportsVision
             val ttsOk = state.androidTtsReady || voiceEngine.isTtsReady
             val voiceOk = ready && voiceEngine.isVadReady && voiceEngine.isSttReady && ttsOk
             state.copy(
                 selectedModelId = option.id,
+                activeRemotePresetId = matchedPreset?.id ?: state.activeRemotePresetId,
+                remoteBaseUrl = if (matchedPreset != null) effUrl else state.remoteBaseUrl,
+                remoteApiKey = if (matchedPreset != null) effKey else state.remoteApiKey,
+                remoteConnected = if (matchedPreset != null) state.presetConnected[matchedPreset.id] else state.remoteConnected,
                 llmReady = ready,
                 llmBackend = backend,
                 supportsVision = vision,
@@ -706,50 +755,84 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         fetchRemoteModels()
     }
 
-    fun fetchRemoteModels() {
-        val url = _uiState.value.remoteBaseUrl
-        val key = _uiState.value.remoteApiKey
-        if (url.isBlank()) {
-            _uiState.update { it.copy(remoteConnected = false) }
+    fun fetchRemoteModels(autoSelectPresetId: String? = null) {
+        val presetsSnap = _uiState.value.remotePresets.filter { it.baseUrl.isNotBlank() }
+        if (presetsSnap.isEmpty()) {
+            _uiState.update { it.copy(remoteConnected = false, presetConnected = emptyMap()) }
             return
         }
         _uiState.update { it.copy(isFetchingRemoteModels = true) }
         viewModelScope.launch(Dispatchers.IO) {
-            val res = remoteLlmClient.fetchAvailableModels(url, key)
-            res.onSuccess { models ->
-                settingsRepo.saveDiscoveredRemoteModels(models)
-                _uiState.update { state ->
-                    val opts = buildModelOptions(state.inventory, models)
-                    var nextSelected = state.selectedModelId
-                    if (nextSelected.startsWith("remote:") && opts.none { it.id == nextSelected }) {
-                        val rawName = nextSelected.removePrefix("remote:").lowercase(Locale.US).substringBefore(":")
-                        val matched = opts.firstOrNull {
-                            it.provider == LlmProvider.REMOTE &&
-                                (it.modelName.equals(rawName, ignoreCase = true) ||
-                                    it.modelName.lowercase(Locale.US).substringBefore(":") == rawName ||
-                                    it.modelName.lowercase(Locale.US).contains(rawName))
-                        }
-                        val fallbackFirst = matched ?: opts.firstOrNull { it.provider == LlmProvider.REMOTE }
-                        if (fallbackFirst != null) {
-                            nextSelected = fallbackFirst.id
-                            settingsRepo.saveSelectedModelId(nextSelected)
-                        }
+            val results = coroutineScope {
+                presetsSnap.map { preset ->
+                    async { preset to remoteLlmClient.fetchAvailableModels(preset.baseUrl, preset.apiKey) }
+                }.awaitAll()
+            }
+            val nextByPreset = _uiState.value.discoveredModelsByPreset.toMutableMap()
+            val nextConnected = _uiState.value.presetConnected.toMutableMap()
+            for ((preset, res) in results) {
+                res.onSuccess { models ->
+                    nextByPreset[preset.id] = models
+                    nextConnected[preset.id] = true
+                }.onFailure {
+                    nextConnected[preset.id] = false
+                }
+            }
+            val activeId = _uiState.value.activeRemotePresetId
+            val activeModels = nextByPreset[activeId].orEmpty()
+            settingsRepo.saveDiscoveredModelsByPreset(nextByPreset)
+            settingsRepo.saveDiscoveredRemoteModels(activeModels)
+            _uiState.update { state ->
+                val opts = buildModelOptions(state.inventory, state.remotePresets, nextByPreset)
+                var nextSelected = state.selectedModelId
+                if (autoSelectPresetId != null) {
+                    val targetFirst = opts.firstOrNull { it.provider == LlmProvider.REMOTE && it.presetId == autoSelectPresetId }
+                    if (targetFirst != null) {
+                        nextSelected = targetFirst.id
+                        settingsRepo.saveSelectedModelId(nextSelected)
                     }
-                    state.copy(
-                        selectedModelId = nextSelected,
-                        discoveredRemoteModels = models,
-                        availableModels = opts,
-                        remoteConnected = true,
-                        isFetchingRemoteModels = false
-                    )
+                } else if (nextSelected.startsWith("remote:") && opts.none { it.id == nextSelected }) {
+                    val rawName = nextSelected.removePrefix("remote:").substringAfterLast(":").lowercase(Locale.US)
+                    val matched = opts.firstOrNull {
+                        it.provider == LlmProvider.REMOTE &&
+                            it.presetId == state.activeRemotePresetId &&
+                            (it.modelName.equals(rawName, ignoreCase = true) ||
+                                it.modelName.lowercase(Locale.US).contains(rawName))
+                    } ?: opts.firstOrNull { it.provider == LlmProvider.REMOTE && it.presetId == state.activeRemotePresetId }
+                    if (matched != null) {
+                        nextSelected = matched.id
+                        settingsRepo.saveSelectedModelId(nextSelected)
+                    }
                 }
-            }.onFailure {
-                _uiState.update { state ->
-                    state.copy(
-                        remoteConnected = false,
-                        isFetchingRemoteModels = false
-                    )
+                val activeOpt = opts.firstOrNull { it.id == nextSelected }
+                val isRemote = activeOpt?.provider == LlmProvider.REMOTE
+                val syncedPreset = if (autoSelectPresetId != null && activeOpt?.presetId == autoSelectPresetId) {
+                    state.remotePresets.firstOrNull { it.id == autoSelectPresetId }
+                } else null
+                if (syncedPreset != null) {
+                    settingsRepo.saveRemotePresets(state.remotePresets, syncedPreset.id)
+                    settingsRepo.saveRemoteConfig(syncedPreset.baseUrl, syncedPreset.apiKey)
                 }
+                val effActiveId = syncedPreset?.id ?: state.activeRemotePresetId
+                val ready = if (isRemote) resolveRemoteEndpoint(state, activeOpt!!).first.isNotBlank() else state.llmReady
+                state.copy(
+                    selectedModelId = nextSelected,
+                    activeRemotePresetId = effActiveId,
+                    remoteBaseUrl = syncedPreset?.baseUrl ?: state.remoteBaseUrl,
+                    remoteApiKey = syncedPreset?.apiKey ?: state.remoteApiKey,
+                    discoveredRemoteModels = nextByPreset[effActiveId].orEmpty(),
+                    discoveredModelsByPreset = nextByPreset,
+                    presetConnected = nextConnected,
+                    availableModels = opts,
+                    remoteConnected = nextConnected[effActiveId] ?: false,
+                    llmReady = ready,
+                    llmBackend = if (isRemote) activeOpt!!.providerLabel else state.llmBackend,
+                    isFetchingRemoteModels = false
+                )
+            }
+            if (autoSelectPresetId != null && llmManager.isReady && _uiState.value.selectedModelId.startsWith("remote:")) {
+                runCatching { llmManager.releaseEngine() }
+                refreshProfilerMetrics()
             }
         }
     }
@@ -1324,7 +1407,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             _uiState.update { it.copy(isInitializing = true, statusBanner = "端末内モデルを確認中...") }
             val inv = ModelPaths.scan(getApplication())
             val ragStats = ragManager.getStats()
-            _uiState.update { it.copy(inventory = inv, availableModels = buildModelOptions(inv, it.discoveredRemoteModels), ragFileCount = ragStats.fileCount, ragChunkCount = ragStats.chunkCount) }
+            _uiState.update { it.copy(inventory = inv, availableModels = buildModelOptions(inv, it.remotePresets, it.discoveredModelsByPreset), ragFileCount = ragStats.fileCount, ragChunkCount = ragStats.chunkCount) }
             if (stateSnap.localRagMode != LocalRagMode.OFF && inv.isEmbeddingReady) {
                 syncRagIndex(forceRebuild = false)
             }
@@ -1345,8 +1428,8 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                 if (llmManager.isReady) {
                     runCatching { llmManager.releaseEngine() }
                 }
-                llmOk = stateSnap.remoteBaseUrl.isNotBlank()
-                backend = "REMOTE"
+                llmOk = resolveRemoteEndpoint(stateSnap, chosenOpt).first.isNotBlank()
+                backend = chosenOpt.providerLabel
                 visionOk = true
             } else if (chosenLocalFile != null && chosenLocalFile.exists()) {
                 _uiState.update { it.copy(statusBanner = "${chosenLocalFile.nameWithoutExtension} (${targetTokens / 1024}K) 初期化中...") }
@@ -1384,9 +1467,10 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             }
 
             _uiState.update { state ->
-                val isRemote = activeModelOption(state).provider == LlmProvider.REMOTE
-                val finalReady = if (isRemote) state.remoteBaseUrl.isNotBlank() else llmOk
-                val finalBackend = if (isRemote) "REMOTE" else backend
+                val activeOpt = activeModelOption(state)
+                val isRemote = activeOpt.provider == LlmProvider.REMOTE
+                val finalReady = if (isRemote) resolveRemoteEndpoint(state, activeOpt).first.isNotBlank() else llmOk
+                val finalBackend = if (isRemote) activeOpt.providerLabel else backend
                 val finalVision = if (isRemote) true else visionOk
                 val finalVoiceOk = finalReady && voiceFilesPresent && ttsOk
                 state.copy(
@@ -1923,9 +2007,10 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
             }
 
             val result = if (selectedOpt.provider == LlmProvider.REMOTE) {
+                val (effUrl, effKey) = resolveRemoteEndpoint(stateNow, selectedOpt)
                 remoteLlmClient.streamReply(
-                    baseUrl = stateNow.remoteBaseUrl,
-                    apiKey = stateNow.remoteApiKey,
+                    baseUrl = effUrl,
+                    apiKey = effKey,
                     modelName = selectedOpt.modelName,
                     systemPrompt = stateNow.systemPrompt,
                     memoryFolderPath = stateNow.memoryFolderPath,
@@ -2231,9 +2316,10 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         val selectedOpt = activeModelOption(state)
         viewModelScope.launch(Dispatchers.Default) {
             val res = if (selectedOpt.provider == LlmProvider.REMOTE) {
+                val (effUrl, effKey) = resolveRemoteEndpoint(state, selectedOpt)
                 remoteLlmClient.summarizeForCompaction(
-                    baseUrl = state.remoteBaseUrl,
-                    apiKey = state.remoteApiKey,
+                    baseUrl = effUrl,
+                    apiKey = effKey,
                     modelName = selectedOpt.modelName,
                     messagesToCompact = toCompact,
                     previousSummary = state.compactedSummary

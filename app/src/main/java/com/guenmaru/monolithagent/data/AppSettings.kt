@@ -38,7 +38,11 @@ data class LlmModelOption(
     val id: String,
     val label: String,
     val provider: LlmProvider,
-    val modelName: String
+    val modelName: String,
+    val presetId: String? = null,
+    val providerLabel: String = if (provider == LlmProvider.LOCAL) "LOCAL" else "REMOTE",
+    val baseUrl: String = "",
+    val apiKey: String = ""
 )
 
 data class RemoteEndpointPreset(
@@ -107,6 +111,7 @@ data class AppSettingsData(
     val remotePresets: List<RemoteEndpointPreset> = emptyList(),
     val activeRemotePresetId: String = "",
     val discoveredRemoteModels: List<String> = emptyList(),
+    val discoveredModelsByPreset: Map<String, List<String>> = emptyMap(),
     val maxContextTokens: Int = 8192,
     val ttsEngineMode: TtsEngineMode = TtsEngineMode.ANDROID,
     val ttsSpeakerId: Int = SherpaVoiceEngine.DEFAULT_JP_SPEAKER_ID,
@@ -125,6 +130,28 @@ data class AppSettingsData(
     val archiveFolderPath: String = AppSettingsRepository.DEFAULT_ARCHIVE_FOLDER_PATH
 ) {
     val localRagEnabled: Boolean get() = localRagMode != LocalRagMode.OFF
+
+    fun resolveRemoteEndpoint(modelId: String = selectedModelId): Triple<String, String, String>? {
+        if (!modelId.startsWith("remote:")) return null
+        val rest = modelId.removePrefix("remote:")
+        val matchedPreset = remotePresets.firstOrNull { rest.startsWith("${it.id}:") }
+        if (matchedPreset != null) {
+            val modelName = rest.removePrefix("${matchedPreset.id}:").trim()
+            if (matchedPreset.baseUrl.isBlank()) return null
+            val effectiveModel = modelName.ifBlank {
+                discoveredModelsByPreset[matchedPreset.id]?.firstOrNull()
+                    ?: discoveredRemoteModels.firstOrNull()
+                    ?: AppSettingsRepository.PRESET_REMOTE_MODELS.first()
+            }
+            return Triple(matchedPreset.baseUrl, matchedPreset.apiKey, effectiveModel)
+        }
+        if (remoteBaseUrl.isBlank()) return null
+        val effectiveModel = rest.trim().ifBlank {
+            discoveredRemoteModels.firstOrNull()
+                ?: AppSettingsRepository.PRESET_REMOTE_MODELS.first()
+        }
+        return Triple(remoteBaseUrl, remoteApiKey, effectiveModel)
+    }
 }
 
 class AppSettingsRepository(context: Context) {
@@ -187,6 +214,7 @@ class AppSettingsRepository(context: Context) {
             .split("\n")
             .map { it.trim() }
             .filter { it.isNotEmpty() }
+        val discoveredByPreset = loadDiscoveredModelsByPresetInternal(activePreset.id, discovered)
 
         val resLimitName = prefs.getString(KEY_RESOURCE_LIMIT_MODE, ResourceLimitMode.AUTO.name)
         val resLimit = runCatching { ResourceLimitMode.valueOf(resLimitName ?: ResourceLimitMode.AUTO.name) }
@@ -207,6 +235,7 @@ class AppSettingsRepository(context: Context) {
             remotePresets = presets,
             activeRemotePresetId = activePreset.id,
             discoveredRemoteModels = discovered,
+            discoveredModelsByPreset = discoveredByPreset,
             maxContextTokens = prefs.getInt(KEY_MAX_TOKENS, 8192),
             ttsEngineMode = mode,
             ttsSpeakerId = prefs.getInt(KEY_TTS_SPEAKER_ID, SherpaVoiceEngine.DEFAULT_JP_SPEAKER_ID),
@@ -294,6 +323,30 @@ class AppSettingsRepository(context: Context) {
         prefs.edit().putString(KEY_DISCOVERED_REMOTE_MODELS, models.distinct().joinToString("\n")).apply()
     }
 
+    private fun loadDiscoveredModelsByPresetInternal(
+        activePresetId: String,
+        legacyDiscovered: List<String>
+    ): Map<String, List<String>> {
+        val raw = prefs.getString(KEY_DISCOVERED_MODELS_BY_PRESET, null)
+        if (!raw.isNullOrBlank()) {
+            val parsed = runCatching {
+                val type = object : TypeToken<Map<String, List<String>>>() {}.type
+                Gson().fromJson<Map<String, List<String>>>(raw, type)
+            }.getOrNull()
+            if (parsed != null) return parsed
+        }
+        return if (legacyDiscovered.isNotEmpty() && activePresetId.isNotBlank()) {
+            mapOf(activePresetId to legacyDiscovered)
+        } else {
+            emptyMap()
+        }
+    }
+
+    fun saveDiscoveredModelsByPreset(modelsByPreset: Map<String, List<String>>) {
+        val clean = modelsByPreset.mapValues { (_, list) -> list.distinct() }
+        prefs.edit().putString(KEY_DISCOVERED_MODELS_BY_PRESET, Gson().toJson(clean)).apply()
+    }
+
     fun saveMaxContextTokens(tokens: Int) {
         prefs.edit().putInt(KEY_MAX_TOKENS, tokens).apply()
     }
@@ -371,6 +424,7 @@ class AppSettingsRepository(context: Context) {
         private const val KEY_REMOTE_PRESETS = "remote_presets_json"
         private const val KEY_ACTIVE_REMOTE_PRESET_ID = "active_remote_preset_id"
         private const val KEY_DISCOVERED_REMOTE_MODELS = "discovered_remote_models"
+        private const val KEY_DISCOVERED_MODELS_BY_PRESET = "discovered_models_by_preset_json"
         private const val KEY_MAX_TOKENS = "max_context_tokens"
         private const val KEY_TTS_ENGINE_MODE = "tts_engine_mode"
         private const val KEY_TTS_SPEAKER_ID = "tts_speaker_id"
