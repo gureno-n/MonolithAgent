@@ -702,26 +702,53 @@ class RemoteLlmClient(
                     onTextDelta("\n\n")
                 }
             }
-            messages.put(
-                JSONObject()
-                    .put("role", "assistant")
-                    .put("content", assistantText.toString())
-                    .put("tool_calls", tcArr)
-            )
-            var addedTokens = ToolCatalog.estimateTextTokens(assistantText.toString()) +
-                ToolCatalog.estimateTextTokens(tcArr.toString()) + 12
-            for ((id, name, argsObj) in executed) {
-                onStatusChanged("Tool: $name")
-                val resMap = executeLocalTool(toolCore, name, argsObj)
-                val resJson = mapToJsonString(resMap)
-                addedTokens += ToolCatalog.estimateTextTokens(resJson) + 12
+            val usedFallback = callBuilders.isEmpty() && fallbackCalls.isNotEmpty()
+            var addedTokens = ToolCatalog.estimateTextTokens(assistantText.toString()) + 12
+            if (usedFallback) {
+                // Models/servers that emit inline tool calls (e.g. MiniCPM5 on MobiInfer) often
+                // do not handle OpenAI role="tool" templates properly and emit immediate EOS.
+                // Feed tool outputs back as a plain user turn so every chat template answers cleanly.
                 messages.put(
                     JSONObject()
-                        .put("role", "tool")
-                        .put("tool_call_id", id)
-                        .put("name", name)
-                        .put("content", resJson)
+                        .put("role", "assistant")
+                        .put("content", assistantText.toString())
                 )
+                val sb = StringBuilder("【ツール実行結果】\n")
+                for ((_, name, argsObj) in executed) {
+                    onStatusChanged("Tool: $name")
+                    val resMap = executeLocalTool(toolCore, name, argsObj)
+                    val resJson = mapToJsonString(resMap)
+                    sb.append("[$name]\n").append(resJson).append("\n\n")
+                }
+                sb.append("上記の結果をもとに、ユーザーの依頼へ分かりやすく回答してください。追加のツール実行が不要ならそのまま最終回答を書いてください。")
+                val userToolMsg = sb.toString()
+                addedTokens += ToolCatalog.estimateTextTokens(userToolMsg) + 12
+                messages.put(
+                    JSONObject()
+                        .put("role", "user")
+                        .put("content", userToolMsg)
+                )
+            } else {
+                messages.put(
+                    JSONObject()
+                        .put("role", "assistant")
+                        .put("content", assistantText.toString())
+                        .put("tool_calls", tcArr)
+                )
+                addedTokens += ToolCatalog.estimateTextTokens(tcArr.toString())
+                for ((id, name, argsObj) in executed) {
+                    onStatusChanged("Tool: $name")
+                    val resMap = executeLocalTool(toolCore, name, argsObj)
+                    val resJson = mapToJsonString(resMap)
+                    addedTokens += ToolCatalog.estimateTextTokens(resJson) + 12
+                    messages.put(
+                        JSONObject()
+                            .put("role", "tool")
+                            .put("tool_call_id", id)
+                            .put("name", name)
+                            .put("content", resJson)
+                    )
+                }
             }
             val (nextMsgs, nextMidCount) = maybeCompactMidLoop(
                 messages = messages,
