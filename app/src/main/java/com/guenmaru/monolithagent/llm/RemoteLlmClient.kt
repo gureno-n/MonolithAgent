@@ -92,10 +92,11 @@ class RemoteLlmClient(
             if (code !in 200..299) throw IllegalStateException("HTTP $code")
             val body = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
             val root = JSONObject(body)
-            val arr = root.optJSONArray("data") ?: return emptyList()
+            val arr = root.optJSONArray("data") ?: root.optJSONArray("models") ?: return emptyList()
             val out = mutableListOf<String>()
             for (i in 0 until arr.length()) {
-                val id = arr.optJSONObject(i)?.optString("id").orEmpty().trim()
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optString("id").ifBlank { obj.optString("name") }.trim()
                 if (id.isNotEmpty()) out += id
             }
             return out

@@ -272,8 +272,12 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         for (preset in presets) {
             val names = linkedSetOf<String>()
             names.addAll(discoveredByPreset[preset.id].orEmpty())
-            if (names.isEmpty() && preset.id == "preset_home_pc") {
-                names.addAll(AppSettingsRepository.PRESET_REMOTE_MODELS)
+            if (names.isEmpty()) {
+                when (preset.id) {
+                    "preset_home_pc" -> names.addAll(AppSettingsRepository.PRESET_REMOTE_MODELS)
+                    "preset_mobiinfer" -> names.add("Qwen4-35B-A3B")
+                    else -> names.add("default")
+                }
             }
             for (name in names) {
                 list += LlmModelOption(
@@ -306,18 +310,49 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun activeModelOption(state: MonolithUiState = _uiState.value): LlmModelOption {
-        return state.availableModels.firstOrNull { it.id == state.selectedModelId }
-            ?: (if (state.selectedModelId.startsWith("remote:")) {
-                val legacyName = state.selectedModelId.removePrefix("remote:")
-                state.availableModels.firstOrNull {
-                    it.provider == LlmProvider.REMOTE && it.presetId == state.activeRemotePresetId && it.modelName == legacyName
+        val exact = state.availableModels.firstOrNull { it.id == state.selectedModelId }
+        if (exact != null) return exact
+        if (state.selectedModelId.startsWith("remote:")) {
+            val rest = state.selectedModelId.removePrefix("remote:")
+            val matchedPreset = state.remotePresets.firstOrNull { rest.startsWith("${it.id}:") }
+            if (matchedPreset != null) {
+                val modelName = rest.removePrefix("${matchedPreset.id}:").ifBlank { "default" }
+                return state.availableModels.firstOrNull {
+                    it.provider == LlmProvider.REMOTE && it.presetId == matchedPreset.id && it.modelName == modelName
                 } ?: state.availableModels.firstOrNull {
-                    it.provider == LlmProvider.REMOTE && it.modelName == legacyName
-                }
-            } else null)
-            ?: (if (state.selectedModelId == AppSettingsRepository.LOCAL_DEFAULT_MODEL_ID) {
-                state.availableModels.firstOrNull { it.provider == LlmProvider.LOCAL }
-            } else null)
+                    it.provider == LlmProvider.REMOTE && it.presetId == matchedPreset.id
+                } ?: LlmModelOption(
+                    id = state.selectedModelId,
+                    label = modelName,
+                    provider = LlmProvider.REMOTE,
+                    modelName = modelName,
+                    presetId = matchedPreset.id,
+                    providerLabel = matchedPreset.name.ifBlank { "REMOTE" },
+                    baseUrl = matchedPreset.baseUrl,
+                    apiKey = matchedPreset.apiKey
+                )
+            }
+            val legacyName = rest
+            return state.availableModels.firstOrNull {
+                it.provider == LlmProvider.REMOTE && it.presetId == state.activeRemotePresetId && it.modelName == legacyName
+            } ?: state.availableModels.firstOrNull {
+                it.provider == LlmProvider.REMOTE && it.modelName == legacyName
+            } ?: state.availableModels.firstOrNull {
+                it.provider == LlmProvider.REMOTE && it.presetId == state.activeRemotePresetId
+            } ?: LlmModelOption(
+                id = state.selectedModelId,
+                label = legacyName.ifBlank { "default" },
+                provider = LlmProvider.REMOTE,
+                modelName = legacyName.ifBlank { "default" },
+                presetId = state.activeRemotePresetId.ifBlank { null },
+                providerLabel = state.remotePresets.firstOrNull { it.id == state.activeRemotePresetId }?.name ?: "REMOTE",
+                baseUrl = state.remoteBaseUrl,
+                apiKey = state.remoteApiKey
+            )
+        }
+        return (if (state.selectedModelId == AppSettingsRepository.LOCAL_DEFAULT_MODEL_ID) {
+            state.availableModels.firstOrNull { it.provider == LlmProvider.LOCAL }
+        } else null)
             ?: state.availableModels.firstOrNull()
             ?: LlmModelOption(
                 id = AppSettingsRepository.LOCAL_DEFAULT_MODEL_ID,
@@ -792,13 +827,16 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                         settingsRepo.saveSelectedModelId(nextSelected)
                     }
                 } else if (nextSelected.startsWith("remote:") && opts.none { it.id == nextSelected }) {
-                    val rawName = nextSelected.removePrefix("remote:").substringAfterLast(":").lowercase(Locale.US)
+                    val rest = nextSelected.removePrefix("remote:")
+                    val targetPresetId = state.remotePresets.firstOrNull { rest.startsWith("${it.id}:") }?.id
+                        ?: state.activeRemotePresetId
+                    val rawName = rest.removePrefix("$targetPresetId:").lowercase(Locale.US)
                     val matched = opts.firstOrNull {
                         it.provider == LlmProvider.REMOTE &&
-                            it.presetId == state.activeRemotePresetId &&
+                            it.presetId == targetPresetId &&
                             (it.modelName.equals(rawName, ignoreCase = true) ||
                                 it.modelName.lowercase(Locale.US).contains(rawName))
-                    } ?: opts.firstOrNull { it.provider == LlmProvider.REMOTE && it.presetId == state.activeRemotePresetId }
+                    } ?: opts.firstOrNull { it.provider == LlmProvider.REMOTE && it.presetId == targetPresetId }
                     if (matched != null) {
                         nextSelected = matched.id
                         settingsRepo.saveSelectedModelId(nextSelected)
@@ -814,7 +852,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     settingsRepo.saveRemoteConfig(syncedPreset.baseUrl, syncedPreset.apiKey)
                 }
                 val effActiveId = syncedPreset?.id ?: state.activeRemotePresetId
-                val ready = if (isRemote) resolveRemoteEndpoint(state, activeOpt!!).first.isNotBlank() else state.llmReady
+                val ready = if (isRemote) resolveRemoteEndpoint(state, activeOpt).first.isNotBlank() else state.llmReady
                 state.copy(
                     selectedModelId = nextSelected,
                     activeRemotePresetId = effActiveId,
@@ -826,7 +864,7 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     availableModels = opts,
                     remoteConnected = nextConnected[effActiveId] ?: false,
                     llmReady = ready,
-                    llmBackend = if (isRemote) activeOpt!!.providerLabel else state.llmBackend,
+                    llmBackend = if (isRemote) activeOpt.providerLabel else state.llmBackend,
                     isFetchingRemoteModels = false
                 )
             }

@@ -1531,7 +1531,8 @@ private fun QuickSetupDialog(
                                         }
                                         if (firstForPreset != null) {
                                             onSelectModel(firstForPreset)
-                                        } else {
+                                        }
+                                        if (!online) {
                                             onRefreshRemoteModels(preset.id)
                                         }
                                     }
