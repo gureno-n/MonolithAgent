@@ -283,6 +283,7 @@ class RemoteLlmClient(
                     autoCompactEnabled = autoCompactEnabled,
                     disableThinking = disableThinking,
                     toolsJson = toolsJson,
+                    enabledToolIds = if (useTools) enabledToolIds else emptySet(),
                     toolCore = toolCore,
                     onStatusChanged = onStatusChanged,
                     onThoughtDelta = onThoughtDelta,
@@ -538,6 +539,7 @@ class RemoteLlmClient(
         autoCompactEnabled: Boolean,
         disableThinking: Boolean,
         toolsJson: JSONArray?,
+        enabledToolIds: Set<String>,
         toolCore: MonolithToolCore,
         onStatusChanged: (String) -> Unit,
         onThoughtDelta: (String) -> Unit,
@@ -660,22 +662,45 @@ class RemoteLlmClient(
                 conn.disconnect()
             }
 
-            if (callBuilders.isEmpty() || cancelRequested.get()) break
+            if (cancelRequested.get()) break
+            val fallbackCalls = if (callBuilders.isEmpty() && enabledToolIds.isNotEmpty()) {
+                extractInlineToolCalls(assistantText.toString(), enabledToolIds)
+            } else {
+                emptyList()
+            }
+            if (callBuilders.isEmpty() && fallbackCalls.isEmpty()) break
 
             val tcArr = JSONArray()
             val executed = mutableListOf<Triple<String, String, JSONObject>>()
-            for ((idx, triple) in callBuilders) {
-                val id = triple.first.toString().ifBlank { "call_$idx" }
-                val name = triple.second.toString()
-                val argsRaw = triple.third.toString().ifBlank { "{}" }
-                val argsObj = runCatching { JSONObject(argsRaw) }.getOrDefault(JSONObject())
-                tcArr.put(
-                    JSONObject()
-                        .put("id", id)
-                        .put("type", "function")
-                        .put("function", JSONObject().put("name", name).put("arguments", argsRaw))
-                )
-                executed += Triple(id, name, argsObj)
+            if (callBuilders.isNotEmpty()) {
+                for ((idx, triple) in callBuilders) {
+                    val id = triple.first.toString().ifBlank { "call_$idx" }
+                    val name = triple.second.toString()
+                    val argsRaw = triple.third.toString().ifBlank { "{}" }
+                    val argsObj = runCatching { JSONObject(argsRaw) }.getOrDefault(JSONObject())
+                    tcArr.put(
+                        JSONObject()
+                            .put("id", id)
+                            .put("type", "function")
+                            .put("function", JSONObject().put("name", name).put("arguments", argsRaw))
+                    )
+                    executed += Triple(id, name, argsObj)
+                }
+            } else {
+                fallbackCalls.forEachIndexed { idx, (name, argsObj) ->
+                    val id = "call_fb_${round}_$idx"
+                    val argsRaw = argsObj.toString()
+                    tcArr.put(
+                        JSONObject()
+                            .put("id", id)
+                            .put("type", "function")
+                            .put("function", JSONObject().put("name", name).put("arguments", argsRaw))
+                    )
+                    executed += Triple(id, name, argsObj)
+                }
+                if (assistantText.isNotEmpty()) {
+                    onTextDelta("\n\n")
+                }
             }
             messages.put(
                 JSONObject()
@@ -1018,6 +1043,94 @@ class RemoteLlmClient(
                 setRequestProperty("Authorization", "Bearer ${apiKey.trim()}")
             }
         }
+    }
+
+    private fun coerceJsonScalar(raw: String): Any {
+        val v = raw.trim()
+        if (v.equals("true", ignoreCase = true)) return true
+        if (v.equals("false", ignoreCase = true)) return false
+        v.toLongOrNull()?.let { num ->
+            return if (num in Int.MIN_VALUE..Int.MAX_VALUE) num.toInt() else num
+        }
+        return v
+    }
+
+    /**
+     * Fallback parser for models/servers (e.g., MiniCPM5 on MobiInfer) that emit inline
+     * tool calls in content instead of structured OpenAI delta.tool_calls.
+     * Supports:
+     * 1) <tool_call>{"name":"...","arguments":{...}}</tool_call>
+     * 2) <function=NAME><parameter=KEY>VAL</parameter></function>
+     * 3) MiniCPM5 / stripped-token XML: (?:<invoke )?name="TOOL"> (?:<parameter )?name="K">V ...
+     */
+    private fun extractInlineToolCalls(text: String, allowedTools: Set<String>): List<Pair<String, JSONObject>> {
+        if (text.isBlank() || allowedTools.isEmpty()) return emptyList()
+        val results = mutableListOf<Pair<String, JSONObject>>()
+
+        // Format 1: <tool_call>{...}</tool_call>
+        val jsonTagRegex = Regex("<tool_call>\\s*(\\{[\\s\\S]*?\\})\\s*</tool_call>")
+        for (m in jsonTagRegex.findAll(text)) {
+            val obj = runCatching { JSONObject(m.groupValues[1]) }.getOrNull() ?: continue
+            val name = obj.optNonNullString("name", "").trim()
+            if (name !in allowedTools) continue
+            val argsObj = obj.optJSONObject("arguments") ?: run {
+                val raw = obj.optNonNullString("arguments", "{}")
+                runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
+            }
+            results += name to argsObj
+        }
+        if (results.isNotEmpty()) return results
+
+        // Format 2: <function=NAME><parameter=KEY>VAL</parameter></function>
+        val fnXmlRegex = Regex("<function=([A-Za-z0-9_]+)>([\\s\\S]*?)</function>")
+        val paramEqRegex = Regex("<parameter=([A-Za-z0-9_]+)>([\\s\\S]*?)</parameter>")
+        for (m in fnXmlRegex.findAll(text)) {
+            val name = m.groupValues[1].trim()
+            if (name !in allowedTools) continue
+            val body = m.groupValues[2]
+            val argsObj = JSONObject()
+            for (pm in paramEqRegex.findAll(body)) {
+                argsObj.put(pm.groupValues[1].trim(), coerceJsonScalar(pm.groupValues[2]))
+            }
+            results += name to argsObj
+        }
+        if (results.isNotEmpty()) return results
+
+        // Format 3: MiniCPM5 / stripped-token XML: name="webSearch"> name="maxResults">8 name="query">...
+        val nameAttrRegex = Regex("(?:<(?:invoke|parameter)\\s+)?name=\"([A-Za-z0-9_]+)\"\\s*>")
+        val allMatches = nameAttrRegex.findAll(text).toList()
+        val toolMatches = allMatches.filter { it.groupValues[1] in allowedTools }
+        if (toolMatches.isEmpty()) return emptyList()
+
+        for (tIdx in toolMatches.indices) {
+            val tm = toolMatches[tIdx]
+            val toolName = tm.groupValues[1]
+            val sliceStart = tm.range.last + 1
+            val nextToolStart = if (tIdx + 1 < toolMatches.size) toolMatches[tIdx + 1].range.first else text.length
+            var sliceEnd = nextToolStart
+            val invokeClose = text.indexOf("</invoke>", sliceStart)
+            if (invokeClose in sliceStart until sliceEnd) sliceEnd = invokeClose
+            val tcClose = text.indexOf("</tool_call>", sliceStart)
+            if (tcClose in sliceStart until sliceEnd) sliceEnd = tcClose
+
+            val slice = text.substring(sliceStart, sliceEnd)
+            val paramMatches = nameAttrRegex.findAll(slice).toList()
+            val argsObj = JSONObject()
+            for (pIdx in paramMatches.indices) {
+                val pm = paramMatches[pIdx]
+                val key = pm.groupValues[1]
+                val valStart = pm.range.last + 1
+                var valEnd = if (pIdx + 1 < paramMatches.size) paramMatches[pIdx + 1].range.first else slice.length
+                val pClose = slice.indexOf("</parameter>", valStart)
+                if (pClose in valStart until valEnd) valEnd = pClose
+                val rawVal = slice.substring(valStart, valEnd).trim()
+                if (rawVal.isNotEmpty()) {
+                    argsObj.put(key, coerceJsonScalar(rawVal))
+                }
+            }
+            results += toolName to argsObj
+        }
+        return results
     }
 
     private fun executeLocalTool(core: MonolithToolCore, name: String, args: JSONObject): Map<String, Any> {
