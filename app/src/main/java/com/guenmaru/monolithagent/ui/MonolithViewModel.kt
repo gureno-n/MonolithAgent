@@ -2058,7 +2058,13 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
 
             val result = if (selectedOpt.provider == LlmProvider.REMOTE) {
                 val (effUrl, effKey) = resolveRemoteEndpoint(stateNow, selectedOpt)
-                remoteLlmClient.streamReply(
+                val statusUpdater: (String) -> Unit = { st ->
+                    AgentForegroundService.updateStatus(getApplication(), st)
+                    updateAssistantMessage(targetSessionId, assistantMsg.id) { msg ->
+                        if (msg.text.isBlank()) msg.copy(statusText = st) else msg
+                    }
+                }
+                val firstResult = remoteLlmClient.streamReply(
                     baseUrl = effUrl,
                     apiKey = effKey,
                     modelName = selectedOpt.modelName,
@@ -2073,15 +2079,53 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
                     enabledToolIds = effectiveToolIds(stateNow),
                     imageFilePath = imagePathForLlm,
                     autoCompactEnabled = stateNow.autoCompactEnabled,
-                    onStatusChanged = { st ->
-                        AgentForegroundService.updateStatus(getApplication(), st)
-                        updateAssistantMessage(targetSessionId, assistantMsg.id) { msg ->
-                            if (msg.text.isBlank()) msg.copy(statusText = st) else msg
-                        }
-                    },
+                    onStatusChanged = statusUpdater,
                     onThoughtDelta = onThought,
                     onTextDelta = onText
                 )
+                val firstErr = firstResult.exceptionOrNull()
+                if (firstErr != null && isLocalMobiInferEndpoint(effUrl) && isMobiInferRecoverableDisconnect(firstErr)) {
+                    val recoveredModel = tryAutoRecoverMobiInferPlus(
+                        baseUrl = effUrl,
+                        apiKey = effKey,
+                        preferredModel = selectedOpt.modelName,
+                        onStatus = statusUpdater
+                    )
+                    if (recoveredModel != null) {
+                        statusUpdater("MobiInfer+ 復旧完了・再送信中...")
+                        synchronized(streamLock) {
+                            rawAssistantBuf.clear()
+                            pendingTextBuf.clear()
+                            pendingThoughtBuf.clear()
+                        }
+                        updateAssistantMessage(targetSessionId, assistantMsg.id) { msg ->
+                            msg.copy(text = "", thought = "", statusText = "MobiInfer+ 復旧完了・再送信中...")
+                        }
+                        remoteLlmClient.streamReply(
+                            baseUrl = effUrl,
+                            apiKey = effKey,
+                            modelName = recoveredModel,
+                            systemPrompt = stateNow.systemPrompt,
+                            memoryFolderPath = stateNow.memoryFolderPath,
+                            skillsFolderPath = stateNow.skillsFolderPath,
+                            compactedSummary = combinedCompacted,
+                            history = priorHistory,
+                            userText = effectivePrompt,
+                            mode = if (voiceController.isRunning) InteractionMode.VOICE else mode,
+                            maxContextTokens = stateNow.maxContextTokens,
+                            enabledToolIds = effectiveToolIds(stateNow),
+                            imageFilePath = imagePathForLlm,
+                            autoCompactEnabled = stateNow.autoCompactEnabled,
+                            onStatusChanged = statusUpdater,
+                            onThoughtDelta = onThought,
+                            onTextDelta = onText
+                        )
+                    } else {
+                        firstResult
+                    }
+                } else {
+                    firstResult
+                }
             } else {
                 if (llmManager.loadedSessionId != targetSessionId) {
                     llmManager.resetConversation(
@@ -2712,4 +2756,80 @@ class MonolithViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch { ragManager.close() }
         super.onCleared()
     }
+
+    private fun isLocalMobiInferEndpoint(url: String): Boolean {
+        val lower = url.trim().lowercase()
+        return lower.contains("://127.0.0.1") || lower.contains("://localhost")
+    }
+
+    private fun isMobiInferRecoverableDisconnect(err: Throwable): Boolean {
+        if (err is kotlinx.coroutines.CancellationException) return false
+        val msg = err.message.orEmpty().lowercase()
+        if (msg.contains("cancelled") || msg.contains("canceled")) return false
+        return err is java.net.ConnectException ||
+            err is java.net.SocketException ||
+            err is java.io.EOFException ||
+            msg.contains("failed to connect") ||
+            msg.contains("connection refused") ||
+            msg.contains("connection reset") ||
+            msg.contains("unexpected end of stream") ||
+            msg.contains("econnrefused") ||
+            msg.contains("broken pipe")
+    }
+
+    private fun parseEndpointPort(url: String): Int {
+        val m = Regex(":(\\d{2,5})(?:/|$)").find(url)
+        val p = m?.groupValues?.getOrNull(1)?.toIntOrNull()
+        return if (p != null && p in 1024..65535) p else 8081
+    }
+
+    private suspend fun tryAutoRecoverMobiInferPlus(
+        baseUrl: String,
+        apiKey: String,
+        preferredModel: String,
+        onStatus: (String) -> Unit
+    ): String? {
+        val ctx = getApplication<Application>()
+        val targetPkg = "com.mobiinfer.monolith"
+        val installed = runCatching {
+            ctx.packageManager.getPackageInfo(targetPkg, 0)
+            true
+        }.getOrDefault(false)
+        if (!installed) {
+            appendToolLog("MobiInfer+ 未インストールのため自動起動をスキップ")
+            return null
+        }
+        val port = parseEndpointPort(baseUrl)
+        onStatus("MobiInfer+ をバックグラウンド自動起動中...")
+        appendToolLog("MobiInfer+ へ AUTO_START_LOCAL_API を送信 (port=$port)")
+        val intent = android.content.Intent("com.mobiinfer.monolith.action.AUTO_START_LOCAL_API").apply {
+            setClassName(targetPkg, "com.mobiinfer.demo.LocalApiForegroundService")
+            putExtra("port", port)
+        }
+        val started = runCatching {
+            androidx.core.content.ContextCompat.startForegroundService(ctx, intent)
+            true
+        }.onFailure { e ->
+            appendToolLog("MobiInfer+ 自動起動失敗: ${e.message}")
+        }.getOrDefault(false)
+        if (!started) return null
+
+        // Poll /v1/models up to ~35 seconds for NPU model reload & server bind
+        for (attempt in 1..28) {
+            kotlinx.coroutines.delay(1250L)
+            onStatus("MobiInfer+ 起動待機中... (${attempt * 1250 / 1000}秒)")
+            val models = runCatching {
+                remoteLlmClient.fetchAvailableModels(baseUrl, apiKey).getOrNull()
+            }.getOrNull()
+            if (models != null && models.isNotEmpty()) {
+                appendToolLog("MobiInfer+ 自動復旧成功: ${models.joinToString(", ")}")
+                val matched = models.firstOrNull { it == preferredModel } ?: models.first()
+                fetchRemoteModels(force = true)
+                return matched
+            }
+        }
+        appendToolLog("MobiInfer+ 自動起動がタイムアウトしました")
+        return null
+    }
+
 }

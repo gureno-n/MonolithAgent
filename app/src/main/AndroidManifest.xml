@@ -25,6 +25,8 @@
 
     <queries>
         <package android:name="com.termux" />
+        <package android:name="com.mobiinfer.monolith" />
+        <package android:name="com.mobiinfer.demo" />
         <intent>
             <action android:name="android.intent.action.TTS_SERVICE" />
         </intent>
